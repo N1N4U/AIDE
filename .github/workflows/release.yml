@@ -1,0 +1,163 @@
+name: Build & Release (Windows)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "doc/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+      - name: Run unit tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./...
+
+  build-windows-exe:
+    needs: test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+          - arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+      - name: Build Windows binary (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.1.0-dev+$("${{ github.sha }}".Substring(0,7))" }
+          go build -trimpath -ldflags "-s -w -X main.version=$ver" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aide-windows-${{ matrix.arch }}-exe
+          path: dist/aide-windows-${{ matrix.arch }}.exe
+
+  build-windows-setup:
+    needs: test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+          - arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build online Windows setup.exe (Inno Setup)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $isccPath)) {
+              choco install innosetup -y --no-progress
+            }
+          }
+          $iscc = if (Get-Command iscc -ErrorAction SilentlyContinue) { "iscc" } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          & $iscc "/DReleaseTag=$tag" "deploy\aide-setup-${{ matrix.arch }}.iss"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aide-windows-${{ matrix.arch }}-setup
+          path: dist/aide-windows-${{ matrix.arch }}-setup.exe
+
+  publish-release:
+    if: github.event_name != 'pull_request'
+    needs: [build-windows-exe, build-windows-setup]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble dist, SHA256SUMS.txt, and latest.json
+        shell: bash
+        run: |
+          mkdir -p dist
+          find artifacts -type f -exec cp {} dist/ \;
+          cd dist
+          sha256sum aide-windows-*.exe | sort -k2 > SHA256SUMS.txt
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+          else
+            TAG="dev"
+            SHORT_SHA="${GITHUB_SHA::7}"
+            VERSION="0.1.0-dev+${SHORT_SHA}"
+          fi
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          NOTES="$(git log -n 10 --pretty='- %s (`%h`)' )"
+
+          python3 - "$TAG" "$VERSION" "$PUB_DATE" "$NOTES" <<'PY'
+          import hashlib, json, os, sys
+          tag, version, pub_date, notes = sys.argv[1:5]
+          base = f"https://github.com/N1N4U/AIDE/releases/download/{tag}"
+          assets = {
+              "windows-x86_64": "aide-windows-amd64.exe",
+              "windows-arm64": "aide-windows-arm64.exe",
+              "windows-x86_64-setup": "aide-windows-amd64-setup.exe",
+              "windows-arm64-setup": "aide-windows-arm64-setup.exe",
+          }
+          platforms = {}
+          for key, filename in assets.items():
+              h = hashlib.sha256(open(filename, "rb").read()).hexdigest()
+              platforms[key] = {"url": f"{base}/{filename}", "sha256": h}
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "pub_date": pub_date,
+              "notes": "## Recent Changes\n\n" + notes,
+              "platforms": platforms,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+          name: ${{ github.ref_type == 'tag' && format('AIDE {0}', github.ref_name) || 'AIDE Dev Build' }}
+          prerelease: ${{ github.ref_type != 'tag' }}
+          files: |
+            dist/aide-windows-amd64.exe
+            dist/aide-windows-arm64.exe
+            dist/aide-windows-amd64-setup.exe
+            dist/aide-windows-arm64-setup.exe
+            dist/latest.json
+            dist/SHA256SUMS.txt
