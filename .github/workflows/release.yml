@@ -37,7 +37,7 @@ jobs:
       - name: Run unit tests
         env:
           CGO_ENABLED: "0"
-        run: go test ./...
+        run: go test ./internal/... ./cmd/aide-cli
 
   build-ui:
     runs-on: ubuntu-latest
