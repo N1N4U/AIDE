@@ -27,6 +27,8 @@ PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=no
 OutputDir=..\dist
 OutputBaseFilename=aide-windows-setup
+SetupIconFile=..\deploy\icon.ico
+UninstallDisplayIcon={app}\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -39,10 +41,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "addpath"; Description: "Add AIDE to user PATH"; Flags: checkedonce
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
+[Files]
+Source: "..\deploy\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+
 [Icons]
-Name: "{group}\AIDE"; Filename: "{app}\{#AppExeName}"
+Name: "{group}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"
 Name: "{group}\Uninstall AIDE"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\AIDE"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath('{app}')

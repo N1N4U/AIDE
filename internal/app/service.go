@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -313,3 +315,74 @@ func (s *Service) WriteFile(root, relPath, content string) error {
 	}
 	return os.WriteFile(target, []byte(content), 0o644)
 }
+
+// ShellResult captures the outcome of a terminal command executed inside a codespace.
+type ShellResult struct {
+	Command  string `json:"command"`
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output"`
+	FTSRef   string `json:"fts_ref,omitempty"`
+}
+
+// RunShellCommand executes a command in dir (PowerShell on Windows, sh elsewhere)
+// and indexes bulky output into .ai/cache/outputs.db (FTS5) for lean mode.
+func (s *Service) RunShellCommand(dir, command string) (ShellResult, error) {
+	if strings.TrimSpace(command) == "" {
+		return ShellResult{}, errors.New("command is empty")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", command)
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+
+	exitCode := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			return ShellResult{Command: command, ExitCode: -1, Output: err.Error()}, nil
+		}
+	}
+	out := buf.String()
+	res := ShellResult{Command: command, ExitCode: exitCode, Output: out}
+
+	if dir != "" && len(out) > 2048 {
+		if store, serr := lean.OpenOutputStore(dir); serr == nil {
+			if sum, kerr := store.Store("terminal", exitCode, out, 30); kerr == nil {
+				res.FTSRef = sum.Ref
+			}
+			_ = store.Close()
+		}
+	}
+	return res, nil
+}
+
+// CreateEmptyFile creates a new file inside the codespace root if it does not exist.
+func (s *Service) CreateEmptyFile(root, relPath string) error {
+	target, err := safeResolve(root, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+

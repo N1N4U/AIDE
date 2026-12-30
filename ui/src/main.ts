@@ -1,13 +1,8 @@
-// Thin bridge to Wails v3 bound Go service (window.aideCall fallback supported).
+// AIDE — 1:1 Hex Panel UI with Chat & Code modes
+
 type RPCResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
 async function call<T>(method: string, ...args: unknown[]): Promise<T> {
-  const w = window as unknown as {
-    wails?: { Call?: (name: string, ...a: unknown[]) => Promise<T> };
-  };
-  if (w.wails?.Call) {
-    return w.wails.Call(`github.com/N1N4U/AIDE/internal/app.Service.${method}`, ...args);
-  }
   const res = await fetch(`/api/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -24,6 +19,8 @@ type CommitRecord = { id: string; message: string; git_sha?: string; created_at:
 type ThreadMeta = { id: string; title: string; active_nodes?: string[] };
 type ProviderInfo = { id: string; name: string; binary: string; installed: boolean; version?: string };
 type RoleConfig = { role: string; provider: string; model?: string; notes?: string };
+type ShellResult = { command: string; exit_code: number; output: string; fts_ref?: string };
+type UpdateResult = { current_version: string; latest_version: string; update_available: boolean; download_url?: string; notes?: string };
 type StatusResp = {
   codespace: { id: string; name: string };
   drift: { added?: string[]; modified?: string[]; deleted?: string[]; stale_nodes?: string[]; has_git: boolean; git_sha?: string };
@@ -32,27 +29,133 @@ type StatusResp = {
   rules: { workflow: string; strict: boolean; pipeline?: string[]; body: string };
 };
 
+type ChatMsg = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
+type OpenTab = { path: string; content: string; original: string };
+type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
+
+const icons = {
+  panelClose: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/><path d="m16 15-3-3 3-3"/></svg>`,
+  plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  search: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>`,
+  settings: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  chevron: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
+  chevronDown: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+  file: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+  send: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`,
+  thread: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  close: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`
+};
+
 const state = {
-  tab: 'graph' as 'graph' | 'files' | 'threads' | 'rules' | 'providers',
+  mode: (localStorage.getItem('aide_mode') === 'code' ? 'code' : 'chat') as 'chat' | 'code',
+  sidebarCollapsed: false,
+  sideTab: 'terminal' as 'terminal' | 'graph' | 'checkpoints' | 'rules',
   codespaces: [] as CodespaceEntry[],
+  threadsByDir: {} as Record<string, ThreadMeta[]>,
+  expandedDirs: new Set<string>(),
+  expandedFolders: new Set<string>(['src', 'internal', 'ui', 'cmd']),
   activeDir: '',
+  activeThreadId: '',
+  sidebarQuery: '',
+  fileQuery: '',
   status: null as StatusResp | null,
   commits: [] as CommitRecord[],
-  threads: [] as ThreadMeta[],
   files: [] as string[],
-  selectedFile: '',
-  fileContent: '',
-  snapshot: '',
+  openTabs: [] as OpenTab[],
+  activeFile: '',
   rulesRaw: '',
+  snapshot: '',
   providers: [] as ProviderInfo[],
   roles: [] as RoleConfig[],
+  selectedProvider: 'claude',
+  selectedRole: 'coder',
+  promptDraft: '',
+  promptRunning: false,
+  messages: {} as Record<string, ChatMsg[]>,
+  terminalLog: 'AIDE integrated shell ready.\nType any PowerShell command below and press Enter.\n',
+  terminalCmd: '',
+  terminalRunning: false,
   version: '0.2.0',
-  message: 'Ready',
-  promptOut: ''
+  statusText: 'Ready',
+  modal: null as null | 'codespace' | 'thread' | 'settings',
+  settingsTab: 'providers' as 'providers' | 'rules' | 'plugins' | 'updates',
+  updateInfo: null as UpdateResult | null,
+  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean }
 };
 
 function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
+  return (s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
+}
+
+function nowTime(): string {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function threadKey(): string {
+  return `${state.activeDir}::${state.activeThreadId || 'default'}`;
+}
+
+function currentMessages(): ChatMsg[] {
+  return state.messages[threadKey()] || [];
+}
+
+function pushMsg(m: ChatMsg) {
+  const k = threadKey();
+  if (!state.messages[k]) state.messages[k] = [];
+  state.messages[k].push(m);
+}
+
+function buildTree(paths: string[], query: string): TreeNode[] {
+  const q = query.trim().toLowerCase();
+  const filtered = q ? paths.filter((p) => p.toLowerCase().includes(q)) : paths;
+  const root: TreeNode = { name: '', path: '', isDir: true, children: [] };
+  for (const p of filtered) {
+    const parts = p.split('/').filter(Boolean);
+    let curr = root;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const isDir = i < parts.length - 1;
+      const fullPath = parts.slice(0, i + 1).join('/');
+      let child = curr.children.find((c) => c.name === part && c.isDir === isDir);
+      if (!child) {
+        child = { name: part, path: fullPath, isDir, children: [] };
+        curr.children.push(child);
+      }
+      curr = child;
+    }
+  }
+  const sortTree = (nodes: TreeNode[]) => {
+    nodes.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1));
+    for (const n of nodes) if (n.isDir) sortTree(n.children);
+  };
+  sortTree(root.children);
+  return root.children;
+}
+
+function renderTreeNodes(nodes: TreeNode[], depth = 0): string {
+  const forceOpen = state.fileQuery.trim().length > 0;
+  return nodes.map((n) => {
+    const pad = 8 + depth * 12;
+    if (n.isDir) {
+      const open = forceOpen || state.expandedFolders.has(n.path);
+      return `
+        <div class="tree-row" data-folder="${esc(n.path)}" data-ctx-dir="${esc(n.path)}" style="padding-left:${pad}px">
+          <span class="faint" style="display:flex">${open ? icons.chevronDown : icons.chevron}</span>
+          <span class="muted" style="display:flex">${icons.folder}</span>
+          <span class="tree-label">${esc(n.name)}</span>
+        </div>
+        ${open ? renderTreeNodes(n.children, depth + 1) : ''}
+      `;
+    }
+    const active = n.path === state.activeFile;
+    return `
+      <div class="tree-row ${active ? 'is-active' : ''}" data-open-file="${esc(n.path)}" data-ctx-file="${esc(n.path)}" style="padding-left:${pad + 14}px">
+        <span class="${active ? '' : 'muted'}" style="display:flex">${icons.file}</span>
+        <span class="tree-label">${esc(n.name)}</span>
+      </div>
+    `;
+  }).join('');
 }
 
 async function refreshAll() {
@@ -61,276 +164,830 @@ async function refreshAll() {
     state.version = info.version;
     state.codespaces = (await call<CodespaceEntry[]>('ListCodespaces')) || [];
     state.providers = (await call<ProviderInfo[]>('DetectProviders')) || [];
+    const firstReady = state.providers.find((p) => p.installed);
+    if (firstReady && !state.providers.some((p) => p.id === state.selectedProvider && p.installed)) {
+      state.selectedProvider = firstReady.id;
+    }
+
+    for (const cs of state.codespaces) {
+      try {
+        state.threadsByDir[cs.path] = (await call<ThreadMeta[]>('ListThreads', cs.path)) || [];
+      } catch {
+        state.threadsByDir[cs.path] = [];
+      }
+    }
     if (!state.activeDir && state.codespaces.length > 0) {
       state.activeDir = state.codespaces[0].path;
+      state.expandedDirs.add(state.activeDir);
     }
     if (state.activeDir) {
+      state.expandedDirs.add(state.activeDir);
       state.status = await call<StatusResp>('GetStatus', state.activeDir);
       state.commits = (await call<CommitRecord[]>('ListCommits', state.activeDir)) || [];
-      state.threads = (await call<ThreadMeta[]>('ListThreads', state.activeDir)) || [];
       state.files = (await call<string[]>('ListFiles', state.activeDir)) || [];
       state.rulesRaw = await call<string>('ReadCodespaceRulesRaw', state.activeDir);
       state.roles = (await call<RoleConfig[]>('LoadRoles', state.activeDir)) || [];
+      const ts = state.threadsByDir[state.activeDir] || [];
+      if (!state.activeThreadId && ts.length > 0) state.activeThreadId = ts[0].id;
     }
   } catch (e) {
-    state.message = String(e);
+    state.statusText = String(e);
   }
   render();
 }
 
-function renderMainPane(): string {
-  if (!state.activeDir) {
-    return `<div class="card"><b>Welcome to AIDE</b><p style="color:var(--muted)">Initialize or open a codespace folder from the top bar to start managing Context Git, rules, threads, and local AI CLIs.</p></div>`;
+async function openFile(relPath: string) {
+  if (!state.activeDir) return;
+  const existing = state.openTabs.find((t) => t.path === relPath);
+  if (existing) {
+    state.activeFile = relPath;
+    state.mode = 'code';
+    localStorage.setItem('aide_mode', 'code');
+    render();
+    return;
   }
-  if (state.tab === 'graph') {
-    const nodes = state.status?.nodes || [];
-    return `
-      <div class="row">
-        <input id="node-id" placeholder="node id (e.g. auth)" />
-        <input id="node-files" placeholder="files (comma-separated relative paths)" />
-        <button class="primary" id="btn-add-node">Save Node</button>
-        <button id="btn-snapshot">Build Snapshot</button>
+  try {
+    const content = await call<string>('ReadFile', state.activeDir, relPath);
+    state.openTabs.push({ path: relPath, content, original: content });
+    state.activeFile = relPath;
+    state.mode = 'code';
+    localStorage.setItem('aide_mode', 'code');
+    state.statusText = `Opened ${relPath}`;
+  } catch (e) {
+    state.statusText = String(e);
+  }
+  render();
+}
+
+function renderSidebar(): string {
+  const c = state.sidebarCollapsed;
+  const q = state.sidebarQuery.trim().toLowerCase();
+  const list = state.codespaces.filter((cs) => {
+    if (!q) return true;
+    if (cs.name.toLowerCase().includes(q)) return true;
+    return (state.threadsByDir[cs.path] || []).some((t) => (t.title || t.id).toLowerCase().includes(q));
+  });
+
+  return `
+    <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
+      <div class="frame-header">
+        <button class="brand-btn" id="btn-brand" title="${c ? 'Expand sidebar' : 'AIDE'}">
+          <img src="./logo.svg" alt="AIDE" class="brand-logo" />
+          ${c ? '' : `<span class="brand-title">AIDE</span>`}
+        </button>
+        ${c ? '' : `<button class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar">${icons.panelClose}</button>`}
       </div>
-      <div class="row">
-        <input id="node-body" placeholder="Concise intent, invariants, decisions..." />
-      </div>
-      <h3>Index (TOON)</h3>
-      <pre class="code">${esc(state.status?.index_toon || 'nodes[0]{id,status,files,deps,checkpoint}:')}</pre>
-      ${nodes.map((n) => `
-        <div class="card">
-          <div class="row"><b>${esc(n.id)}</b><span class="badge ${esc(n.status)}">${esc(n.status)}</span><span class="spacer"></span><span style="color:var(--muted)">${esc(n.last_checkpoint || '-')}</span></div>
-          <div style="color:var(--muted);margin-bottom:6px">${esc((n.files || []).join(', ') || 'no files')}</div>
-          <pre class="code">${esc(n.body || '')}</pre>
+
+      ${c ? '' : `
+        <div class="sidebar-search">
+          <div style="position:relative;flex:1">
+            <input class="ds-input" id="sidebar-search" value="${esc(state.sidebarQuery)}" placeholder="Search..." style="padding-left:28px" />
+            <span class="faint" style="position:absolute;left:9px;top:9px;pointer-events:none;display:flex">${icons.search}</span>
+          </div>
+          <button class="icon-btn" id="btn-open-cs-modal" title="Open / Init Codespace" style="border-color:var(--ds-border);background:var(--ds-subtle)">${icons.plus}</button>
         </div>
-      `).join('')}
-      ${state.snapshot ? `<h3>Snapshot (.ai/snapshot.md)</h3><pre class="code">${esc(state.snapshot)}</pre>` : ''}
-    `;
-  }
-  if (state.tab === 'files') {
-    return `
-      <div class="row">
-        <span style="color:var(--muted)">${esc(state.selectedFile || 'Select a file from the left sidebar')}</span>
-        <span class="spacer"></span>
-        ${state.selectedFile ? `<button class="primary" id="btn-save-file">Save File</button>` : ''}
+      `}
+
+      <div class="sidebar-scroll">
+        ${c ? list.map((cs) => `
+          <button class="icon-btn" data-select-cs="${esc(cs.path)}" title="${esc(cs.name)}" style="margin:0 auto;width:36px;height:36px;${cs.path === state.activeDir ? 'background:var(--ds-subtle);border-color:var(--ds-border-strong);color:var(--ds-text)' : ''}">
+            <span style="font-size:11px;font-weight:700">${esc(cs.name.slice(0, 2).toUpperCase())}</span>
+          </button>
+        `).join('') : `
+          <div class="group-label">
+            <span>Codespaces</span>
+            <span class="faint">${list.length}</span>
+          </div>
+          ${list.length === 0 ? `
+            <div class="ds-tile" style="margin:4px 2px">
+              <div class="muted" style="font-size:12px">No codespaces yet.</div>
+              <button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-empty-add-cs">Add Codespace</button>
+            </div>
+          ` : list.map((cs) => {
+            const isActive = cs.path === state.activeDir;
+            const expanded = state.expandedDirs.has(cs.path);
+            const threads = state.threadsByDir[cs.path] || [];
+            return `
+              <div class="cs-block">
+                <div class="cs-row ${isActive ? 'is-active' : ''}" data-select-cs="${esc(cs.path)}">
+                  <span class="faint" data-toggle-cs="${esc(cs.path)}" style="display:flex">${expanded ? icons.chevronDown : icons.chevron}</span>
+                  <span class="status-dot ${isActive ? 'online' : ''}"></span>
+                  <span class="cs-name">${esc(cs.name)}</span>
+                  <button class="icon-btn sm" data-new-thread="${esc(cs.path)}" title="New thread">${icons.plus}</button>
+                </div>
+                ${expanded ? `
+                  <div class="cs-threads">
+                    ${threads.length === 0 ? `
+                      <div class="thread-row ${isActive && !state.activeThreadId ? 'is-active' : ''}" data-select-thread="${esc(cs.path)}::default">
+                        <span class="faint" style="display:flex">${icons.thread}</span>
+                        <span class="cs-name">General</span>
+                        ${isActive && !state.activeThreadId ? '<span class="active-dot"></span>' : ''}
+                      </div>
+                    ` : threads.map((t) => {
+                      const tActive = isActive && state.activeThreadId === t.id;
+                      return `
+                        <div class="thread-row ${tActive ? 'is-active' : ''}" data-select-thread="${esc(cs.path)}::${esc(t.id)}">
+                          <span class="${tActive ? '' : 'faint'}" style="display:flex">${icons.thread}</span>
+                          <span class="cs-name">${esc(t.title || t.id)}</span>
+                          ${tActive ? '<span class="active-dot"></span>' : ''}
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        `}
       </div>
-      <textarea id="file-editor" rows="24">${esc(state.fileContent)}</textarea>
-    `;
-  }
-  if (state.tab === 'threads') {
-    return `
-      <div class="row">
-        <input id="thread-id" placeholder="thread-id (e.g. auth-jwt)" />
-        <input id="thread-title" placeholder="Thread title" />
-        <button class="primary" id="btn-add-thread">Create Thread</button>
+
+      <div class="sidebar-footer" style="${c ? 'justify-content:center' : ''}">
+        <button class="user-btn" id="btn-open-settings" title="Settings & Plugins">
+          <div class="user-avatar">AD</div>
+          ${c ? '' : `
+            <div class="user-meta">
+              <span class="user-name">AIDE Workspace</span>
+              <span class="user-role">v${esc(state.version)}</span>
+            </div>
+          `}
+        </button>
+        ${c ? '' : `<button class="icon-btn" id="btn-open-settings-gear" title="Settings">${icons.settings}</button>`}
       </div>
-      ${(state.threads || []).map((t) => `
-        <div class="card">
-          <div class="row"><b>${esc(t.title || t.id)}</b><span class="badge">${esc(t.id)}</span><span class="spacer"></span>
-            <button data-handoff="${esc(t.id)}">Generate Handoff</button>
+    </aside>
+  `;
+}
+
+function renderChatPane(): string {
+  const drift = state.status?.drift;
+  const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
+  const csName = state.status?.codespace.name || 'No Codespace';
+  const activeThread = (state.threadsByDir[state.activeDir] || []).find((t) => t.id === state.activeThreadId);
+  const threadLabel = activeThread?.title || state.activeThreadId || 'General';
+  const msgs = currentMessages();
+
+  return `
+    <section class="frame frame-chat">
+      <header class="frame-header">
+        <div class="breadcrumb">
+          <span class="crumb-section">${esc(csName)}</span>
+          <span class="crumb-sep">›</span>
+          <span class="crumb-current">${esc(threadLabel)}</span>
+        </div>
+        <div class="row">
+          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+            <button class="mode-btn ${state.mode === 'chat' ? 'is-active' : ''}" data-mode="chat">Chat</button>
+            <button class="mode-btn ${state.mode === 'code' ? 'is-active' : ''}" data-mode="code">Code</button>
+          </div>
+          ${state.activeDir ? `<button class="ds-btn ds-btn-sm" id="btn-checkpoint" title="Record deterministic Context Git checkpoint">Checkpoint (${changed})</button>` : ''}
+        </div>
+      </header>
+
+      <div class="chat-scroll" id="chat-scroll">
+        ${msgs.length === 0 ? `
+          <div class="chat-welcome ib-frame anim-slide">
+            <span class="ib-c ib-c-tl"></span><span class="ib-c ib-c-tr"></span>
+            <span class="ib-c ib-c-bl"></span><span class="ib-c ib-c-br"></span>
+            <img src="./logo.svg" alt="AIDE" class="chat-welcome-logo" />
+            <h2>${state.activeDir ? esc(csName) : 'Welcome to AIDE'}</h2>
+            <p>${state.activeDir
+              ? 'Ask your local AI CLI to plan, edit, or audit code. Context Git tracks every file hash automatically and keeps your graph fresh.'
+              : 'Open or initialize a project folder from the left sidebar to start working with Context Git, rules, and local AI CLIs.'}</p>
+            <div class="row" style="justify-content:center;flex-wrap:wrap;margin-top:4px">
+              ${state.activeDir ? `
+                <button class="ds-btn ds-btn-sm" data-quick-prompt="Inspect .ai/index.toon and summarize the codebase architecture">Summarize repo</button>
+                <button class="ds-btn ds-btn-sm" data-quick-prompt="Review pending git/hash changes and list potential bugs">Review changes</button>
+                <button class="ds-btn ds-btn-sm" id="btn-welcome-snapshot">Build snapshot.md</button>
+              ` : `
+                <button class="ds-btn ds-btn-primary" id="btn-welcome-add-cs">Open / Init Codespace</button>
+              `}
+            </div>
+          </div>
+        ` : msgs.map((m) => m.role === 'user' ? `
+          <div class="msg msg-user anim-slide">
+            <div class="msg-bubble">${esc(m.text)}</div>
+            <div class="faint" style="font-size:10.5px">${esc(m.time)}</div>
+          </div>
+        ` : `
+          <div class="msg msg-ai anim-slide">
+            <div class="msg-head">
+              <span class="ds-badge">${esc(m.provider || 'ai')}</span>
+              <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
+              <span>${esc(m.time)}</span>
+            </div>
+            <div class="msg-bubble">${esc(m.text)}</div>
+          </div>
+        `).join('')}
+        ${state.promptRunning ? `<div class="msg msg-ai"><div class="msg-head pulsing"><span class="active-dot"></span><span>Running ${esc(state.selectedProvider)} (${esc(state.selectedRole)})…</span></div></div>` : ''}
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer-card">
+          <textarea class="composer-input" id="composer-input" placeholder="Ask anything. @ files, $ nodes, / commands">${esc(state.promptDraft)}</textarea>
+          <div class="composer-bar">
+            <select class="composer-select" id="composer-provider" title="Official local CLI (BYOS)">
+              ${state.providers.map((p) => `<option value="${esc(p.id)}" ${p.id === state.selectedProvider ? 'selected' : ''}>${esc(p.name)}${p.installed ? '' : ' (missing)'}</option>`).join('')}
+            </select>
+            <select class="composer-select" id="composer-role" title="Agent role preset">
+              ${(state.roles.length ? state.roles : [{ role: 'coder', provider: 'codex' }]).map((r) => `<option value="${esc(r.role)}" ${r.role === state.selectedRole ? 'selected' : ''}>${esc(r.role)}</option>`).join('')}
+            </select>
+            <button class="ds-btn ds-btn-sm" id="btn-handoff" title="Generate structured handoff.md">Handoff</button>
+            <span class="spacer"></span>
+            <span class="faint" style="font-size:10.5px">Ctrl+Enter</span>
+            <button class="send-btn" id="btn-send-prompt" title="Send prompt">${icons.send}</button>
           </div>
         </div>
-      `).join('')}
-      <div class="card">
-        <h3>Run Local AI Provider Prompt</h3>
-        <div class="row">
-          <select id="run-provider">${state.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${p.installed ? 'ready' : 'missing'})</option>`).join('')}</select>
-          <select id="run-role">${state.roles.map((r) => `<option value="${esc(r.role)}">${esc(r.role)}</option>`).join('')}</select>
-        </div>
-        <textarea id="run-prompt" rows="4" placeholder="Enter task prompt (backend auto-checkpoints on completion)..."></textarea>
-        <div class="row" style="margin-top:8px"><button class="primary" id="btn-run-prompt">Run Prompt</button></div>
-        ${state.promptOut ? `<pre class="code">${esc(state.promptOut)}</pre>` : ''}
       </div>
-    `;
-  }
-  if (state.tab === 'rules') {
-    return `
-      <div class="row">
-        <span>Workflow: <b>${esc(state.status?.rules.workflow || 'default')}</b></span>
-        <span class="badge ${state.status?.rules.strict ? 'stale' : ''}">${state.status?.rules.strict ? 'strict: true' : 'warn mode'}</span>
-        <span class="spacer"></span>
-        <button class="primary" id="btn-save-rules">Save .ai/rules.md</button>
-      </div>
-      <textarea id="rules-editor" rows="20">${esc(state.rulesRaw)}</textarea>
-    `;
-  }
+    </section>
+  `;
+}
+
+function renderTerminalInner(): string {
   return `
-    <h3>Detected Official Local CLIs (BYOS)</h3>
-    ${state.providers.map((p) => `
-      <div class="card row">
-        <b>${esc(p.name)}</b><span style="color:var(--muted)">(${esc(p.binary)})</span>
+    <div class="terminal-wrap">
+      <div class="terminal-out" id="terminal-out">${esc(state.terminalLog)}</div>
+      <form class="terminal-prompt" id="terminal-form">
+        <span class="muted">›</span>
+        <input id="terminal-input" value="${esc(state.terminalCmd)}" placeholder="${state.activeDir ? 'Run command in codespace…' : 'Open a codespace first'}" ${state.terminalRunning ? 'disabled' : ''} />
+        ${state.terminalRunning ? '<span class="ds-badge ds-badge-amber pulsing">running</span>' : ''}
+      </form>
+    </div>
+  `;
+}
+
+function renderChatSidePane(): string {
+  const nodes = state.status?.nodes || [];
+  const drift = state.status?.drift;
+  const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
+
+  let body = '';
+  if (state.sideTab === 'terminal') {
+    body = renderTerminalInner();
+  } else if (state.sideTab === 'graph') {
+    body = `
+      <div class="pane-body">
+        <div class="row">
+          <input class="ds-input" id="node-id" placeholder="node id (e.g. auth)" />
+          <button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-save-node">Save</button>
+        </div>
+        <input class="ds-input" id="node-files" placeholder="files (comma-separated relative paths)" />
+        <input class="ds-input" id="node-body" placeholder="Intent, invariants, decisions…" />
+        <div class="row">
+          <span class="faint" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.05em">index.toon</span>
+          <span class="spacer"></span>
+          <button class="ds-btn ds-btn-sm" id="btn-build-snapshot">Snapshot</button>
+        </div>
+        <pre class="code-block">${esc(state.status?.index_toon || 'nodes[0]{id,status,files,deps,checkpoint}:')}</pre>
+        ${nodes.map((n) => `
+          <div class="ds-tile">
+            <div class="row">
+              <b>${esc(n.id)}</b>
+              <span class="ds-badge ${n.status === 'fresh' ? 'ds-badge-green' : 'ds-badge-amber'}">${esc(n.status)}</span>
+              <span class="spacer"></span>
+              <span class="faint mono" style="font-size:10.5px">${esc(n.last_checkpoint || '-')}</span>
+            </div>
+            <div class="muted mono" style="font-size:11px">${esc((n.files || []).join(', ') || 'no files linked')}</div>
+            ${n.body ? `<div class="code-block">${esc(n.body)}</div>` : ''}
+          </div>
+        `).join('')}
+        ${state.snapshot ? `<pre class="code-block">${esc(state.snapshot)}</pre>` : ''}
+      </div>
+    `;
+  } else if (state.sideTab === 'checkpoints') {
+    body = `
+      <div class="pane-body">
+        <div class="ds-tile">
+          <div class="row"><b>Drift Status</b><span class="spacer"></span><span class="ds-badge ${drift?.has_git ? 'ds-badge-green' : 'ds-badge-neutral'}">${drift?.has_git ? esc(drift.git_sha || 'git') : 'hash-only'}</span></div>
+          <div class="muted" style="font-size:12px">${changed} pending file change(s) · ${drift?.stale_nodes?.length || 0} stale node(s)</div>
+        </div>
+        ${state.commits.slice().reverse().slice(0, 20).map((c) => `
+          <div class="ds-tile">
+            <div class="row"><b class="mono" style="font-size:12px">${esc(c.id)}</b>${c.git_sha ? `<span class="ds-badge">${esc(c.git_sha)}</span>` : ''}<span class="spacer"></span><span class="faint" style="font-size:10px">${esc((c.created_at || '').slice(11, 16))}</span></div>
+            <div class="muted" style="font-size:12px">${esc(c.message)}</div>
+          </div>
+        `).join('') || '<div class="muted" style="font-size:12px;padding:8px">No checkpoints yet.</div>'}
+      </div>
+    `;
+  } else {
+    body = `
+      <div class="pane-body">
+        <div class="row">
+          <span class="ds-badge ${state.status?.rules.strict ? 'ds-badge-amber' : 'ds-badge-neutral'}">${state.status?.rules.strict ? 'strict: true' : 'warn mode'}</span>
+          <span class="muted" style="font-size:11.5px">${esc(state.status?.rules.workflow || 'default')}</span>
+          <span class="spacer"></span>
+          <button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-save-rules">Save</button>
+        </div>
+        <textarea class="code-block" id="rules-editor" style="flex:1;min-height:300px;resize:none">${esc(state.rulesRaw)}</textarea>
+      </div>
+    `;
+  }
+
+  return `
+    <aside class="frame frame-side">
+      <div class="tab-strip">
+        ${(['terminal', 'graph', 'checkpoints', 'rules'] as const).map((t) => `
+          <button class="tab-btn ${state.sideTab === t ? 'is-active' : ''}" data-side-tab="${t}">${t === 'checkpoints' ? 'Git' : t[0].toUpperCase() + t.slice(1)}</button>
+        `).join('')}
         <span class="spacer"></span>
-        <span class="badge ${p.installed ? 'fresh' : 'missing'}">${p.installed ? esc(p.version || 'installed') : 'not found'}</span>
+        ${state.sideTab === 'terminal' ? `<button class="icon-btn sm" id="btn-clear-term" title="Clear terminal">${icons.close}</button>` : ''}
       </div>
-    `).join('')}
-    <h3>Role Routing Presets</h3>
-    ${state.roles.map((r) => `
-      <div class="card row">
-        <b>${esc(r.role)}</b><span class="badge">${esc(r.provider)} / ${esc(r.model || 'default')}</span>
-        <span class="spacer"></span><span style="color:var(--muted)">${esc(r.notes || '')}</span>
+      ${body}
+    </aside>
+  `;
+}
+
+function renderCodeEditorStack(): string {
+  const active = state.openTabs.find((t) => t.path === state.activeFile);
+  const lineCount = active ? Math.max(1, active.content.split('\n').length) : 1;
+  const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+
+  return `
+    <div class="frame-editor-stack">
+      <section class="frame frame-editor">
+        <div class="editor-tabs">
+          ${state.openTabs.map((t) => {
+            const name = t.path.split('/').pop() || t.path;
+            const dirty = t.content !== t.original;
+            return `
+              <div class="editor-tab ${t.path === state.activeFile ? 'is-active' : ''}" data-switch-tab="${esc(t.path)}">
+                <span>${esc(name)}${dirty ? ' •' : ''}</span>
+                <button class="icon-btn sm" data-close-tab="${esc(t.path)}" style="width:16px;height:16px">${icons.close}</button>
+              </div>
+            `;
+          }).join('') || `<span class="faint" style="padding:0 10px;font-size:11.5px">Select a file from the explorer →</span>`}
+          <span class="spacer"></span>
+          ${active ? `<button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-save-active-file" style="margin-right:4px">Save</button>` : ''}
+        </div>
+        ${active ? `
+          <div class="editor-surface">
+            <div class="editor-lines">${lineNums}</div>
+            <textarea class="editor-textarea" id="code-editor" spellcheck="false">${esc(active.content)}</textarea>
+          </div>
+        ` : `
+          <div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--ds-text-faint);background:var(--theme-bg-base)">
+            No file open
+          </div>
+        `}
+      </section>
+
+      <section class="frame frame-terminal-bottom">
+        <div class="frame-head-sm">
+          <span>Terminal</span>
+          <button class="icon-btn sm" id="btn-clear-term" title="Clear terminal">${icons.close}</button>
+        </div>
+        ${renderTerminalInner()}
+      </section>
+    </div>
+  `;
+}
+
+function renderExplorer(): string {
+  const tree = buildTree(state.files, state.fileQuery);
+  return `
+    <aside class="frame frame-explorer">
+      <div class="frame-head-sm">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(state.status?.codespace.name || 'Explorer')}</span>
+        <button class="icon-btn sm" id="btn-refresh-files" title="Refresh files">↻</button>
       </div>
-    `).join('')}
+      <div style="padding:8px 8px 4px">
+        <input class="ds-input" id="file-search" value="${esc(state.fileQuery)}" placeholder="Search files" style="height:28px;font-size:12px" />
+      </div>
+      <div class="pane-body" style="padding:4px 6px 10px;gap:1px">
+        ${tree.length ? renderTreeNodes(tree) : '<div class="faint" style="padding:8px;font-size:12px">No files</div>'}
+      </div>
+    </aside>
+  `;
+}
+
+function renderModal(): string {
+  if (!state.modal) return '';
+  if (state.modal === 'codespace') {
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card" style="width:460px">
+          <div class="frame-header"><span class="crumb-current">Open / Init Codespace</span><button class="icon-btn" id="btn-close-modal">${icons.close}</button></div>
+          <div class="pane-body">
+            <label class="muted" style="font-size:11.5px">Project Folder Path</label>
+            <input class="ds-input" id="modal-cs-path" value="${esc(state.activeDir)}" placeholder="D:\\Project\\MyApp" />
+            <label class="muted" style="font-size:11.5px">Display Name (optional)</label>
+            <input class="ds-input" id="modal-cs-name" placeholder="MyApp" />
+            <div class="row" style="margin-top:8px;justify-content:flex-end">
+              <button class="ds-btn" id="btn-modal-relocate">Relocate Moved Folder</button>
+              <button class="ds-btn ds-btn-primary" id="btn-modal-init-cs">Open / Init</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (state.modal === 'thread') {
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card" style="width:420px">
+          <div class="frame-header"><span class="crumb-current">New Thread</span><button class="icon-btn" id="btn-close-modal">${icons.close}</button></div>
+          <div class="pane-body">
+            <label class="muted" style="font-size:11.5px">Thread ID</label>
+            <input class="ds-input" id="modal-thread-id" placeholder="auth-jwt" />
+            <label class="muted" style="font-size:11.5px">Title</label>
+            <input class="ds-input" id="modal-thread-title" placeholder="Implement JWT Auth" />
+            <div class="row" style="margin-top:8px;justify-content:flex-end">
+              <button class="ds-btn" id="btn-close-modal-2">Cancel</button>
+              <button class="ds-btn ds-btn-primary" id="btn-modal-create-thread">Create Thread</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  // Settings modal (Providers, Rules, Plugins preview, Updates)
+  let sBody = '';
+  if (state.settingsTab === 'providers') {
+    sBody = `
+      <div class="group-label" style="padding-left:0">Detected Local CLIs (BYOS)</div>
+      ${state.providers.map((p) => `
+        <div class="ds-tile row">
+          <b>${esc(p.name)}</b><span class="faint mono" style="font-size:11px">${esc(p.binary)}</span>
+          <span class="spacer"></span>
+          <span class="ds-badge ${p.installed ? 'ds-badge-green' : 'ds-badge-red'}">${p.installed ? esc(p.version || 'ready') : 'missing'}</span>
+        </div>
+      `).join('')}
+      <div class="group-label" style="padding-left:0;margin-top:8px">Role Routing Presets</div>
+      ${state.roles.map((r) => `
+        <div class="ds-tile row">
+          <b>${esc(r.role)}</b><span class="ds-badge">${esc(r.provider)} · ${esc(r.model || 'default')}</span>
+          <span class="spacer"></span><span class="muted" style="font-size:11.5px">${esc(r.notes || '')}</span>
+        </div>
+      `).join('')}
+    `;
+  } else if (state.settingsTab === 'rules') {
+    sBody = `
+      <div class="ds-tile">
+        <div class="row"><b>Active Workflow</b><span class="ds-badge ${state.status?.rules.strict ? 'ds-badge-amber' : ''}">${state.status?.rules.strict ? 'strict: true' : 'warn mode'}</span></div>
+        <div class="muted mono" style="font-size:11.5px">${esc((state.status?.rules.pipeline || []).join(' → '))}</div>
+      </div>
+      <div class="muted" style="font-size:12px">Edit per-codespace rules in the <b>Rules</b> tab or <code>.ai/rules.md</code>.</div>
+    `;
+  } else if (state.settingsTab === 'plugins') {
+    sBody = `
+      <div class="ds-tile">
+        <div class="row"><b>Plugin SDK</b><span class="ds-badge ds-badge-amber">Phase 3 Preview</span></div>
+        <div class="muted" style="font-size:12px">Custom plugins will layer UI tiles, context extractors, and slash commands over MCP + <code>aide-plugin.json</code> manifests.</div>
+      </div>
+      <div class="ds-tile row"><b>MCP Server (stdio)</b><span class="spacer"></span><span class="ds-badge ds-badge-green">Ready (aide-cli mcp)</span></div>
+    `;
+  } else {
+    sBody = `
+      <div class="ds-tile">
+        <div class="row"><b>AIDE v${esc(state.version)}</b><span class="spacer"></span><button class="ds-btn ds-btn-sm" id="btn-check-update">Check Dev Updates</button></div>
+        ${state.updateInfo ? `
+          <div class="muted" style="font-size:12px">Latest: <b>${esc(state.updateInfo.latest_version)}</b> · ${state.updateInfo.update_available ? 'Update available!' : 'Up to date'}</div>
+        ` : `<div class="faint" style="font-size:11.5px">Checks GitHub Releases latest.json with SHA-256 verification.</div>`}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-card">
+        <div class="frame-header"><span class="crumb-current">Settings</span><button class="icon-btn" id="btn-close-modal">${icons.close}</button></div>
+        <div class="tab-strip">
+          ${(['providers', 'rules', 'plugins', 'updates'] as const).map((t) => `
+            <button class="tab-btn ${state.settingsTab === t ? 'is-active' : ''}" data-settings-tab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>
+          `).join('')}
+        </div>
+        <div class="pane-body">${sBody}</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderContextMenu(): string {
+  const m = state.ctxMenu;
+  if (!m) return '';
+  return `
+    <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File…</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
+      <button class="ctx-item" data-ctx-action="mention">Add @${esc(m.path.split('/').pop() || m.path)} to Chat</button>
+      <button class="ctx-item" data-ctx-action="copypath">Copy Relative Path</button>
+      <button class="ctx-item" data-ctx-action="refresh">Refresh Explorer</button>
+    </div>
   `;
 }
 
 function render() {
   const root = document.getElementById('app')!;
-  const drift = state.status?.drift;
-  const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
+  const prevScroll = document.getElementById('chat-scroll')?.scrollTop;
+  const prevTermScroll = document.getElementById('terminal-out')?.scrollTop;
 
   root.innerHTML = `
-    <div class="shell">
-      <header class="topbar">
-        <span class="brand">AIDE</span>
-        <input id="cs-path" style="width:280px" value="${esc(state.activeDir)}" placeholder="Codespace path (e.g. D:\\Project\\AIDE)" />
-        <button id="btn-init-cs" class="primary">Open / Init</button>
-        <button id="btn-relocate-cs">Relocate</button>
-        <span class="spacer"></span>
-        <button id="btn-checkpoint">Checkpoint (${changed})</button>
-        <span class="badge">v${esc(state.version)}</span>
-      </header>
-      <div class="workspace">
-        <aside class="sidebar">
-          <h3>Codespaces</h3>
-          ${state.codespaces.map((c) => `
-            <div class="list-item ${c.path === state.activeDir ? 'active' : ''}" data-cs="${esc(c.path)}">
-              <span>${esc(c.name)}</span>
-            </div>
-          `).join('') || '<div style="color:var(--muted)">None registered</div>'}
-          <h3>Files</h3>
-          ${state.files.slice(0, 60).map((f) => `
-            <div class="list-item ${f === state.selectedFile ? 'active' : ''}" data-file="${esc(f)}">
-              <span style="overflow:hidden;text-overflow:ellipsis">${esc(f)}</span>
-            </div>
-          `).join('')}
-        </aside>
-        <main class="main">
-          <nav class="tabs">
-            ${(['graph', 'files', 'threads', 'rules', 'providers'] as const).map((t) =>
-              `<button class="tab ${state.tab === t ? 'active' : ''}" data-tab="${t}">${t.toUpperCase()}</button>`
-            ).join('')}
-          </nav>
-          <section class="pane">${renderMainPane()}</section>
-        </main>
-        <aside class="inspector">
-          <h3>Context Git Checkpoints</h3>
-          ${state.commits.slice().reverse().slice(0, 12).map((c) => `
-            <div class="card">
-              <div class="row"><b>${esc(c.id)}</b>${c.git_sha ? `<span class="badge">${esc(c.git_sha)}</span>` : ''}</div>
-              <div style="color:var(--muted)">${esc(c.message)}</div>
-            </div>
-          `).join('') || '<div style="color:var(--muted)">No checkpoints yet</div>'}
-          <h3>Drift Status</h3>
-          <div class="card">
-            <div>Git: <b>${drift?.has_git ? esc(drift.git_sha || 'yes') : 'hash-only mode'}</b></div>
-            <div>Changed: <b>${changed}</b> file(s)</div>
-            <div>Stale nodes: <b>${drift?.stale_nodes?.length || 0}</b></div>
-          </div>
-        </aside>
-      </div>
-      <footer class="statusbar">
-        <span>${esc(state.message)}</span>
-        <span class="spacer"></span>
-        <span>${esc(state.status?.codespace.id || '')}</span>
-      </footer>
+    <div class="app-root mode-${state.mode}">
+      ${renderSidebar()}
+      ${renderChatPane()}
+      ${state.mode === 'chat' ? renderChatSidePane() : `${renderCodeEditorStack()}${renderExplorer()}`}
     </div>
+    ${renderModal()}
+    ${renderContextMenu()}
   `;
 
-  root.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) =>
-    el.addEventListener('click', () => { state.tab = el.dataset.tab as typeof state.tab; render(); })
-  );
-  root.querySelectorAll<HTMLElement>('[data-cs]').forEach((el) =>
-    el.addEventListener('click', async () => { state.activeDir = el.dataset.cs || ''; await refreshAll(); })
-  );
-  root.querySelectorAll<HTMLElement>('[data-file]').forEach((el) =>
-    el.addEventListener('click', async () => {
-      const rel = el.dataset.file || '';
-      state.selectedFile = rel;
-      state.fileContent = await call<string>('ReadFile', state.activeDir, rel);
-      state.tab = 'files';
+  if (prevScroll !== undefined) {
+    const el = document.getElementById('chat-scroll');
+    if (el) el.scrollTop = prevScroll;
+  }
+  const term = document.getElementById('terminal-out');
+  if (term) term.scrollTop = prevTermScroll ?? term.scrollHeight;
+
+  bindEvents(root);
+}
+
+async function sendPrompt() {
+  const text = state.promptDraft.trim();
+  if (!text || !state.activeDir || state.promptRunning) return;
+  state.promptDraft = '';
+  pushMsg({ id: String(Date.now()), role: 'user', text, time: nowTime() });
+  state.promptRunning = true;
+  render();
+  try {
+    const out = await call<string>('RunProviderPrompt', state.activeDir, state.selectedProvider, state.selectedRole, text);
+    pushMsg({ id: String(Date.now() + 1), role: 'assistant', text: out || '(empty response)', provider: state.selectedProvider, agentRole: state.selectedRole, time: nowTime() });
+    state.statusText = `Completed ${state.selectedProvider} (${state.selectedRole}) + auto-checkpoint`;
+  } catch (e) {
+    pushMsg({ id: String(Date.now() + 1), role: 'assistant', text: `Error: ${e}`, provider: state.selectedProvider, agentRole: state.selectedRole, time: nowTime() });
+    state.statusText = String(e);
+  }
+  state.promptRunning = false;
+  await refreshAll();
+  const cs = document.getElementById('chat-scroll');
+  if (cs) cs.scrollTop = cs.scrollHeight;
+}
+
+function bindEvents(root: HTMLElement) {
+  root.querySelector('#btn-brand')?.addEventListener('click', () => {
+    if (state.sidebarCollapsed) { state.sidebarCollapsed = false; render(); }
+  });
+  root.querySelector('#btn-collapse-sidebar')?.addEventListener('click', () => {
+    state.sidebarCollapsed = true;
+    render();
+  });
+  root.querySelector('#sidebar-search')?.addEventListener('input', (e) => {
+    state.sidebarQuery = (e.target as HTMLInputElement).value;
+    render();
+    (document.getElementById('sidebar-search') as HTMLInputElement | null)?.focus();
+  });
+  root.querySelector('#file-search')?.addEventListener('input', (e) => {
+    state.fileQuery = (e.target as HTMLInputElement).value;
+    render();
+    (document.getElementById('file-search') as HTMLInputElement | null)?.focus();
+  });
+
+  root.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) =>
+    el.addEventListener('click', () => {
+      state.mode = el.dataset.mode as 'chat' | 'code';
+      localStorage.setItem('aide_mode', state.mode);
       render();
     })
   );
-  root.querySelector('#btn-init-cs')?.addEventListener('click', async () => {
-    const dir = (root.querySelector('#cs-path') as HTMLInputElement).value.trim();
+  root.querySelectorAll<HTMLElement>('[data-side-tab]').forEach((el) =>
+    el.addEventListener('click', () => { state.sideTab = el.dataset.sideTab as typeof state.sideTab; render(); })
+  );
+  root.querySelectorAll<HTMLElement>('[data-settings-tab]').forEach((el) =>
+    el.addEventListener('click', () => { state.settingsTab = el.dataset.settingsTab as typeof state.settingsTab; render(); })
+  );
+
+  root.querySelectorAll<HTMLElement>('[data-toggle-cs]').forEach((el) =>
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const d = el.dataset.toggleCs || '';
+      if (state.expandedDirs.has(d)) state.expandedDirs.delete(d);
+      else state.expandedDirs.add(d);
+      render();
+    })
+  );
+  root.querySelectorAll<HTMLElement>('[data-select-cs]').forEach((el) =>
+    el.addEventListener('click', async () => {
+      const d = el.dataset.selectCs || '';
+      state.activeDir = d;
+      state.expandedDirs.add(d);
+      state.activeThreadId = '';
+      await refreshAll();
+    })
+  );
+  root.querySelectorAll<HTMLElement>('[data-select-thread]').forEach((el) =>
+    el.addEventListener('click', async () => {
+      const [dir, tid] = (el.dataset.selectThread || '').split('::');
+      state.activeDir = dir;
+      state.activeThreadId = tid === 'default' ? '' : tid;
+      await refreshAll();
+    })
+  );
+  root.querySelectorAll<HTMLElement>('[data-new-thread]').forEach((el) =>
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      state.activeDir = el.dataset.newThread || state.activeDir;
+      state.modal = 'thread';
+      render();
+    })
+  );
+
+  root.querySelector('#btn-open-cs-modal')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
+  root.querySelector('#btn-empty-add-cs')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
+  root.querySelector('#btn-welcome-add-cs')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
+  root.querySelector('#btn-open-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); });
+  root.querySelector('#btn-open-settings-gear')?.addEventListener('click', () => { state.modal = 'settings'; render(); });
+  root.querySelector('#btn-close-modal')?.addEventListener('click', () => { state.modal = null; render(); });
+  root.querySelector('#btn-close-modal-2')?.addEventListener('click', () => { state.modal = null; render(); });
+  root.querySelector('#modal-backdrop')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) { state.modal = null; render(); }
+  });
+
+  root.querySelector('#btn-modal-init-cs')?.addEventListener('click', async () => {
+    const dir = (document.getElementById('modal-cs-path') as HTMLInputElement).value.trim();
+    const name = (document.getElementById('modal-cs-name') as HTMLInputElement).value.trim();
     if (!dir) return;
-    await call('InitCodespace', dir, '');
+    await call('InitCodespace', dir, name);
     state.activeDir = dir;
-    state.message = `Opened codespace ${dir}`;
+    state.modal = null;
     await refreshAll();
   });
-  root.querySelector('#btn-relocate-cs')?.addEventListener('click', async () => {
-    const dir = (root.querySelector('#cs-path') as HTMLInputElement).value.trim();
+  root.querySelector('#btn-modal-relocate')?.addEventListener('click', async () => {
+    const dir = (document.getElementById('modal-cs-path') as HTMLInputElement).value.trim();
     if (!dir) return;
     await call('RelocateCodespace', dir);
     state.activeDir = dir;
-    state.message = `Relocated codespace to ${dir}`;
+    state.modal = null;
     await refreshAll();
   });
+  root.querySelector('#btn-modal-create-thread')?.addEventListener('click', async () => {
+    const id = (document.getElementById('modal-thread-id') as HTMLInputElement).value.trim();
+    const title = (document.getElementById('modal-thread-title') as HTMLInputElement).value.trim();
+    if (!id || !state.activeDir) return;
+    await call('CreateThread', state.activeDir, id, title || id, []);
+    state.activeThreadId = id;
+    state.modal = null;
+    await refreshAll();
+  });
+
   root.querySelector('#btn-checkpoint')?.addEventListener('click', async () => {
     if (!state.activeDir) return;
-    const cp = await call<CommitRecord>('Checkpoint', state.activeDir, 'manual UI checkpoint', []);
-    state.message = `Recorded ${cp.id}`;
+    const cp = await call<CommitRecord>('Checkpoint', state.activeDir, 'manual checkpoint', []);
+    state.statusText = `Recorded ${cp.id}`;
     await refreshAll();
   });
-  root.querySelector('#btn-add-node')?.addEventListener('click', async () => {
-    const id = (root.querySelector('#node-id') as HTMLInputElement).value.trim();
-    const files = (root.querySelector('#node-files') as HTMLInputElement).value.split(',').map((s) => s.trim()).filter(Boolean);
-    const body = (root.querySelector('#node-body') as HTMLInputElement).value;
-    if (!id) return;
-    await call('SaveNode', state.activeDir, id, files, [], body);
-    state.message = `Saved node ${id}`;
-    await refreshAll();
-  });
-  root.querySelector('#btn-snapshot')?.addEventListener('click', async () => {
+  root.querySelector('#btn-welcome-snapshot')?.addEventListener('click', async () => {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
-    state.message = 'Rebuilt .ai/snapshot.md';
+    state.sideTab = 'graph';
+    state.mode = 'chat';
     render();
   });
-  root.querySelector('#btn-save-file')?.addEventListener('click', async () => {
-    const content = (root.querySelector('#file-editor') as HTMLTextAreaElement).value;
-    await call('WriteFile', state.activeDir, state.selectedFile, content);
-    state.message = `Saved ${state.selectedFile}`;
+  root.querySelector('#btn-build-snapshot')?.addEventListener('click', async () => {
+    state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
+    render();
+  });
+  root.querySelector('#btn-save-node')?.addEventListener('click', async () => {
+    const id = (document.getElementById('node-id') as HTMLInputElement).value.trim();
+    const files = (document.getElementById('node-files') as HTMLInputElement).value.split(',').map((s) => s.trim()).filter(Boolean);
+    const body = (document.getElementById('node-body') as HTMLInputElement).value;
+    if (!id || !state.activeDir) return;
+    await call('SaveNode', state.activeDir, id, files, [], body);
     await refreshAll();
   });
   root.querySelector('#btn-save-rules')?.addEventListener('click', async () => {
-    const content = (root.querySelector('#rules-editor') as HTMLTextAreaElement).value;
+    const content = (document.getElementById('rules-editor') as HTMLTextAreaElement).value;
     await call('SaveCodespaceRulesRaw', state.activeDir, content);
-    state.message = 'Saved .ai/rules.md';
     await refreshAll();
   });
-  root.querySelector('#btn-add-thread')?.addEventListener('click', async () => {
-    const id = (root.querySelector('#thread-id') as HTMLInputElement).value.trim();
-    const title = (root.querySelector('#thread-title') as HTMLInputElement).value.trim();
-    if (!id) return;
-    await call('CreateThread', state.activeDir, id, title || id, []);
-    state.message = `Created thread ${id}`;
-    await refreshAll();
+  root.querySelector('#btn-check-update')?.addEventListener('click', async () => {
+    state.updateInfo = await call<UpdateResult>('CheckUpdate', 'dev');
+    render();
   });
-  root.querySelectorAll<HTMLElement>('[data-handoff]').forEach((el) =>
-    el.addEventListener('click', async () => {
-      const tid = el.dataset.handoff || '';
-      const md = await call<string>('BuildHandoff', state.activeDir, tid, 'Resume task cleanly', 'code', 'Continue from pending diff', []);
-      state.promptOut = md;
-      state.message = `Generated handoff.md for ${tid}`;
+
+  // Composer
+  const composer = document.getElementById('composer-input') as HTMLTextAreaElement | null;
+  composer?.addEventListener('input', () => { state.promptDraft = composer.value; });
+  composer?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendPrompt(); }
+  });
+  root.querySelector('#composer-provider')?.addEventListener('change', (e) => {
+    state.selectedProvider = (e.target as HTMLSelectElement).value;
+  });
+  root.querySelector('#composer-role')?.addEventListener('change', (e) => {
+    state.selectedRole = (e.target as HTMLSelectElement).value;
+  });
+  root.querySelector('#btn-send-prompt')?.addEventListener('click', () => void sendPrompt());
+  root.querySelector('#btn-handoff')?.addEventListener('click', async () => {
+    if (!state.activeDir) return;
+    const md = await call<string>('BuildHandoff', state.activeDir, state.activeThreadId || 'general', state.promptDraft || 'Continue task', 'code', 'Resume from pending changes', []);
+    pushMsg({ id: String(Date.now()), role: 'assistant', text: md, provider: 'aide', agentRole: 'handoff', time: nowTime() });
+    render();
+  });
+  root.querySelectorAll<HTMLElement>('[data-quick-prompt]').forEach((el) =>
+    el.addEventListener('click', () => {
+      state.promptDraft = el.dataset.quickPrompt || '';
+      render();
+      (document.getElementById('composer-input') as HTMLTextAreaElement | null)?.focus();
+    })
+  );
+
+  // Terminal
+  root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
+    state.terminalLog = '';
+    render();
+  });
+  root.querySelector('#terminal-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('terminal-input') as HTMLInputElement;
+    const cmd = input.value.trim();
+    if (!cmd || !state.activeDir) return;
+    state.terminalCmd = '';
+    state.terminalRunning = true;
+    state.terminalLog += `\n› ${cmd}\n`;
+    render();
+    try {
+      const res = await call<ShellResult>('RunShellCommand', state.activeDir, cmd);
+      state.terminalLog += res.output || '';
+      if (res.fts_ref) state.terminalLog += `\n[lean FTS5 indexed: ${res.fts_ref}]\n`;
+      if (res.exit_code !== 0) state.terminalLog += `[exit ${res.exit_code}]\n`;
+    } catch (err) {
+      state.terminalLog += `error: ${err}\n`;
+    }
+    state.terminalRunning = false;
+    render();
+  });
+
+  // File Explorer & Code Editor
+  root.querySelector('#btn-refresh-files')?.addEventListener('click', () => void refreshAll());
+  root.querySelectorAll<HTMLElement>('[data-folder]').forEach((el) =>
+    el.addEventListener('click', () => {
+      const fp = el.dataset.folder || '';
+      if (state.expandedFolders.has(fp)) state.expandedFolders.delete(fp);
+      else state.expandedFolders.add(fp);
       render();
     })
   );
-  root.querySelector('#btn-run-prompt')?.addEventListener('click', async () => {
-    const provider = (root.querySelector('#run-provider') as HTMLSelectElement).value;
-    const role = (root.querySelector('#run-role') as HTMLSelectElement).value;
-    const prompt = (root.querySelector('#run-prompt') as HTMLTextAreaElement).value.trim();
-    if (!prompt) return;
-    state.message = `Running ${provider} (${role})...`;
-    render();
-    try {
-      state.promptOut = await call<string>('RunProviderPrompt', state.activeDir, provider, role, prompt);
-      state.message = `Completed ${provider} (${role}) + auto-checkpoint`;
-    } catch (e) {
-      state.promptOut = String(e);
-      state.message = `Provider error: ${e}`;
-    }
+  root.querySelectorAll<HTMLElement>('[data-open-file]').forEach((el) =>
+    el.addEventListener('click', () => void openFile(el.dataset.openFile || ''))
+  );
+  root.querySelectorAll<HTMLElement>('[data-switch-tab]').forEach((el) =>
+    el.addEventListener('click', () => {
+      state.activeFile = el.dataset.switchTab || '';
+      render();
+    })
+  );
+  root.querySelectorAll<HTMLElement>('[data-close-tab]').forEach((el) =>
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const p = el.dataset.closeTab || '';
+      state.openTabs = state.openTabs.filter((t) => t.path !== p);
+      if (state.activeFile === p) state.activeFile = state.openTabs[0]?.path || '';
+      render();
+    })
+  );
+  const editor = document.getElementById('code-editor') as HTMLTextAreaElement | null;
+  editor?.addEventListener('input', () => {
+    const tab = state.openTabs.find((t) => t.path === state.activeFile);
+    if (tab) tab.content = editor.value;
+  });
+  root.querySelector('#btn-save-active-file')?.addEventListener('click', async () => {
+    const tab = state.openTabs.find((t) => t.path === state.activeFile);
+    if (!tab) return;
+    await call('WriteFile', state.activeDir, tab.path, tab.content);
+    tab.original = tab.content;
+    state.statusText = `Saved ${tab.path}`;
     await refreshAll();
   });
+
+  // Right-click Context Menu on File Explorer (inspired by t3pro)
+  root.querySelectorAll<HTMLElement>('[data-ctx-file], [data-ctx-dir]').forEach((el) =>
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const isDir = !!el.dataset.ctxDir;
+      state.ctxMenu = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 160), path: el.dataset.ctxDir || el.dataset.ctxFile || '', isDir };
+      render();
+    })
+  );
+  if (state.ctxMenu) {
+    window.addEventListener('click', () => { state.ctxMenu = null; render(); }, { once: true });
+    root.querySelectorAll<HTMLElement>('[data-ctx-action]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const act = btn.dataset.ctxAction;
+        const target = state.ctxMenu;
+        state.ctxMenu = null;
+        if (!target) return;
+        if (act === 'open') await openFile(target.path);
+        if (act === 'mention') {
+          state.promptDraft = `${state.promptDraft ? state.promptDraft + ' ' : ''}@${target.path} `;
+        }
+        if (act === 'copypath') await navigator.clipboard?.writeText(target.path);
+        if (act === 'refresh') await refreshAll();
+        if (act === 'newfile') {
+          const name = window.prompt(`New file inside ${target.path}/`);
+          if (name) {
+            await call('CreateEmptyFile', state.activeDir, `${target.path}/${name}`);
+            await refreshAll();
+          }
+        }
+        render();
+      })
+    );
+  }
 }
 
 void refreshAll();

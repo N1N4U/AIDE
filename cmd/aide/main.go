@@ -33,6 +33,7 @@ func main() {
 	wailsApp := application.New(application.Options{
 		Name:        "AIDE",
 		Description: "Agentic IDE with Versioned Context Git, Lean FTS5 Mode, Rules & BYOS Providers",
+		Icon:        aide.AppIcon,
 		Services: []application.Service{
 			application.NewService(svc),
 		},
@@ -42,9 +43,9 @@ func main() {
 	})
 
 	wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:  "AIDE — Agentic IDE",
-		Width:  1360,
-		Height: 840,
+		Title:  "AIDE",
+		Width:  1440,
+		Height: 880,
 		URL:    "/",
 	})
 
