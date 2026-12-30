@@ -1,15 +1,14 @@
-; Inno Setup script for AIDE (Windows ARM64 Online Setup Wizard)
+; Inno Setup script for AIDE (Universal Windows AMD64 + ARM64 Online Installer)
 #ifndef ReleaseTag
   #define ReleaseTag "dev"
 #endif
 #define AppName "AIDE"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppPublisher "N1N4U"
 #define AppURL "https://github.com/N1N4U/AIDE"
 #define AppExeName "aide.exe"
-#define AssetName "aide-windows-arm64.exe"
-#define DownloadURL "https://github.com/N1N4U/AIDE/releases/download/" + ReleaseTag + "/" + AssetName
-#define SumsURL "https://github.com/N1N4U/AIDE/releases/download/" + ReleaseTag + "/SHA256SUMS.txt"
+#define BaseDownloadURL "https://github.com/N1N4U/AIDE/releases/download/" + ReleaseTag
+#define SumsURL BaseDownloadURL + "/SHA256SUMS.txt"
 
 [Setup]
 AppId={{8F6C2B4D-1A7E-4C3B-9D5E-2F4A6B8C0D12}
@@ -21,13 +20,13 @@ AppPublisherURL={#AppURL}
 DefaultDirName={autopf}\AIDE
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-ArchitecturesAllowed=arm64
-ArchitecturesInstallIn64BitMode=arm64
+ArchitecturesAllowed=x64compatible arm64
+ArchitecturesInstallIn64BitMode=x64compatible arm64
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=no
 OutputDir=..\dist
-OutputBaseFilename=aide-windows-arm64-setup
+OutputBaseFilename=aide-windows-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -41,9 +40,9 @@ Name: "addpath"; Description: "Add AIDE to user PATH"; Flags: checkedonce
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Icons]
-Name: "{group}\AIDE"; Filename: "{cmd}"; Parameters: "/K """"{app}\{#AppExeName}"" help"""; WorkingDir: "{app}"
+Name: "{group}\AIDE"; Filename: "{app}\{#AppExeName}"
 Name: "{group}\Uninstall AIDE"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\AIDE"; Filename: "{cmd}"; Parameters: "/K """"{app}\{#AppExeName}"" help"""; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\AIDE"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath('{app}')
@@ -58,6 +57,14 @@ begin
   Result := '';
 end;
 
+function GetTargetAsset(): String;
+begin
+  if IsARM64() then
+    Result := 'aide-windows-arm64.exe'
+  else
+    Result := 'aide-windows-amd64.exe';
+end;
+
 function DownloadAndVerify(): String;
 var
   ScriptPath: String;
@@ -65,9 +72,13 @@ var
   ResultCode: Integer;
   AppDir: String;
   ExePath: String;
+  AssetName: String;
+  DownloadURL: String;
 begin
   AppDir := ExpandConstant('{app}');
   ExePath := AppDir + '\{#AppExeName}';
+  AssetName := GetTargetAsset();
+  DownloadURL := '{#BaseDownloadURL}/' + AssetName;
   ScriptPath := ExpandConstant('{tmp}\aide-download.ps1');
 
   Script := TStringList.Create;
@@ -76,11 +87,11 @@ begin
     Script.Add('[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12');
     Script.Add('New-Item -ItemType Directory -Force -Path ''' + AppDir + ''' | Out-Null');
     Script.Add('$exe = ''' + ExePath + '''');
-    Script.Add('Invoke-WebRequest -Uri ''{#DownloadURL}'' -OutFile $exe -UseBasicParsing');
+    Script.Add('Invoke-WebRequest -Uri ''' + DownloadURL + ''' -OutFile $exe -UseBasicParsing');
     Script.Add('$resp = Invoke-WebRequest -Uri ''{#SumsURL}'' -UseBasicParsing');
     Script.Add('if ($resp.Content -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($resp.Content) } else { $sums = [string]$resp.Content }');
-    Script.Add('$line = ($sums -split "\r?\n" | Where-Object { $_ -match ''{#AssetName}'' } | Select-Object -First 1)');
-    Script.Add('if (-not $line) { throw ''Checksum entry not found for {#AssetName}'' }');
+    Script.Add('$line = ($sums -split "\r?\n" | Where-Object { $_ -match ''' + AssetName + ''' } | Select-Object -First 1)');
+    Script.Add('if (-not $line) { throw ''Checksum entry not found for ' + AssetName + ''' }');
     Script.Add('$expected = ($line.Trim() -split ''\s+'')[0].ToLower()');
     Script.Add('$actual = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()');
     Script.Add('if ($actual -ne $expected) { Remove-Item $exe -Force -ErrorAction SilentlyContinue; throw "SHA-256 mismatch: expected $expected, got $actual" }');
@@ -91,12 +102,12 @@ begin
 
   if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
-    Result := 'Failed to launch PowerShell to download AIDE.';
+    Result := 'Failed to launch PowerShell to download ' + AssetName + '.';
     exit;
   end;
   if (ResultCode <> 0) or (not FileExists(ExePath)) then
   begin
-    Result := 'Failed to download or verify {#AssetName} (exit code ' + IntToStr(ResultCode) + '). Check your internet connection and try again.';
+    Result := 'Failed to download or verify ' + AssetName + ' (exit code ' + IntToStr(ResultCode) + '). Check your internet connection and try again.';
     exit;
   end;
   DeleteFile(ScriptPath);

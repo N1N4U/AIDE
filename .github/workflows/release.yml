@@ -27,15 +27,33 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache: true
       - name: Run unit tests
         env:
           CGO_ENABLED: "0"
         run: go test ./...
 
+  build-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - run: npm run build
+        working-directory: ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+
   build-windows-exe:
-    needs: test
+    needs: [test, build-ui]
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -45,11 +63,15 @@ jobs:
           - arch: arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache: true
-      - name: Build Windows binary (${{ matrix.arch }})
+      - name: Build Windows desktop app (aide-windows-${{ matrix.arch }}.exe)
         shell: pwsh
         env:
           CGO_ENABLED: "0"
@@ -57,8 +79,8 @@ jobs:
           GOARCH: ${{ matrix.arch }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.1.0-dev+$("${{ github.sha }}".Substring(0,7))" }
-          go build -trimpath -ldflags "-s -w -X main.version=$ver" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide-cli
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.2.0-dev+$("${{ github.sha }}".Substring(0,7))" }
+          go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X main.version=$ver" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide
       - uses: actions/upload-artifact@v4
         with:
           name: aide-windows-${{ matrix.arch }}-exe
@@ -67,15 +89,9 @@ jobs:
   build-windows-setup:
     needs: test
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-          - arch: arm64
     steps:
       - uses: actions/checkout@v4
-      - name: Build online Windows setup.exe (Inno Setup)
+      - name: Build universal online Windows setup.exe (Inno Setup)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -87,11 +103,11 @@ jobs:
           }
           $iscc = if (Get-Command iscc -ErrorAction SilentlyContinue) { "iscc" } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
-          & $iscc "/DReleaseTag=$tag" "deploy\aide-setup-${{ matrix.arch }}.iss"
+          & $iscc "/DReleaseTag=$tag" "deploy\aide-windows-setup.iss"
       - uses: actions/upload-artifact@v4
         with:
-          name: aide-windows-${{ matrix.arch }}-setup
-          path: dist/aide-windows-${{ matrix.arch }}-setup.exe
+          name: aide-windows-setup
+          path: dist/aide-windows-setup.exe
 
   publish-release:
     if: github.event_name != 'pull_request'
@@ -118,20 +134,19 @@ jobs:
           else
             TAG="dev"
             SHORT_SHA="${GITHUB_SHA::7}"
-            VERSION="0.1.0-dev+${SHORT_SHA}"
+            VERSION="0.2.0-dev+${SHORT_SHA}"
           fi
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           NOTES="$(git log -n 10 --pretty='- %s (`%h`)' )"
 
           python3 - "$TAG" "$VERSION" "$PUB_DATE" "$NOTES" <<'PY'
-          import hashlib, json, os, sys
+          import hashlib, json, sys
           tag, version, pub_date, notes = sys.argv[1:5]
           base = f"https://github.com/N1N4U/AIDE/releases/download/{tag}"
           assets = {
               "windows-x86_64": "aide-windows-amd64.exe",
               "windows-arm64": "aide-windows-arm64.exe",
-              "windows-x86_64-setup": "aide-windows-amd64-setup.exe",
-              "windows-arm64-setup": "aide-windows-arm64-setup.exe",
+              "windows-universal-setup": "aide-windows-setup.exe",
           }
           platforms = {}
           for key, filename in assets.items():
@@ -157,7 +172,6 @@ jobs:
           files: |
             dist/aide-windows-amd64.exe
             dist/aide-windows-arm64.exe
-            dist/aide-windows-amd64-setup.exe
-            dist/aide-windows-arm64-setup.exe
+            dist/aide-windows-setup.exe
             dist/latest.json
             dist/SHA256SUMS.txt

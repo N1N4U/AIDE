@@ -1,0 +1,315 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/N1N4U/AIDE/internal/codespace"
+	"github.com/N1N4U/AIDE/internal/contextgit"
+	"github.com/N1N4U/AIDE/internal/lean"
+	"github.com/N1N4U/AIDE/internal/providers"
+	"github.com/N1N4U/AIDE/internal/router"
+	"github.com/N1N4U/AIDE/internal/rules"
+	"github.com/N1N4U/AIDE/internal/updater"
+	"github.com/N1N4U/AIDE/internal/worktree"
+)
+
+// Service exposes AIDE's Phase 1 + Phase 2 capabilities to the Wails v3 frontend.
+type Service struct {
+	version string
+}
+
+// NewService constructs the AIDE application service.
+func NewService(version string) *Service {
+	if version == "" {
+		version = "0.2.0-dev"
+	}
+	return &Service{version: version}
+}
+
+// AppInfo describes runtime metadata for the UI header/settings.
+type AppInfo struct {
+	Version   string `json:"version"`
+	GlobalDir string `json:"global_dir"`
+	Platform  string `json:"platform"`
+	GoArch    string `json:"goarch"`
+}
+
+func (s *Service) GetAppInfo() (AppInfo, error) {
+	gd, err := codespace.GlobalDir()
+	if err != nil {
+		return AppInfo{}, err
+	}
+	return AppInfo{
+		Version:   s.version,
+		GlobalDir: gd,
+		Platform:  updater.PlatformKey(),
+		GoArch:    runtime.GOARCH,
+	}, nil
+}
+
+func (s *Service) ListCodespaces() ([]codespace.Entry, error) {
+	reg, err := codespace.OpenRegistry("")
+	if err != nil {
+		return nil, err
+	}
+	defer reg.Close()
+	return reg.List()
+}
+
+func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
+	reg, err := codespace.OpenRegistry("")
+	if err != nil {
+		return codespace.Meta{}, err
+	}
+	defer reg.Close()
+	return codespace.Init(dir, name, reg)
+}
+
+func (s *Service) RelocateCodespace(dir string) (codespace.Meta, error) {
+	reg, err := codespace.OpenRegistry("")
+	if err != nil {
+		return codespace.Meta{}, err
+	}
+	defer reg.Close()
+	return codespace.Relocate(dir, reg)
+}
+
+// StatusResponse aggregates codespace metadata, drift, node index, and rules summary.
+type StatusResponse struct {
+	Codespace codespace.Meta         `json:"codespace"`
+	Drift     contextgit.DriftReport `json:"drift"`
+	Nodes     []contextgit.Node      `json:"nodes"`
+	IndexTOON string                 `json:"index_toon"`
+	Rules     rules.EffectiveRules   `json:"rules"`
+}
+
+func (s *Service) GetStatus(dir string) (StatusResponse, error) {
+	meta, err := codespace.ReadMeta(dir)
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	drift, err := contextgit.DetectDrift(dir)
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	nodes, err := contextgit.ListNodes(dir)
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	eff, err := rules.Load(dir)
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	return StatusResponse{
+		Codespace: meta,
+		Drift:     drift,
+		Nodes:     nodes,
+		IndexTOON: lean.EncodeIndexTOON(nodes),
+		Rules:     eff,
+	}, nil
+}
+
+func (s *Service) SaveNode(dir, id string, files, deps []string, body string) (contextgit.Node, error) {
+	n := contextgit.Node{
+		NodeFrontmatter: contextgit.NodeFrontmatter{
+			ID:             id,
+			Status:         contextgit.NodeFresh,
+			VerifiedGitSHA: contextgit.GitHEAD(dir),
+			Files:          files,
+			EdgesOut:       deps,
+		},
+		Body: body,
+	}
+	if err := contextgit.SaveNode(dir, n); err != nil {
+		return contextgit.Node{}, err
+	}
+	nodes, _ := contextgit.ListNodes(dir)
+	_, _ = lean.WriteIndexAndNodes(dir, nodes)
+	return n, nil
+}
+
+func (s *Service) ListCommits(dir string) ([]contextgit.CommitRecord, error) {
+	return contextgit.ListCommits(dir)
+}
+
+func (s *Service) Checkpoint(dir, message string, verifiedNodes []string) (contextgit.CommitRecord, error) {
+	cp, err := contextgit.Checkpoint(dir, message, verifiedNodes)
+	if err != nil {
+		return contextgit.CommitRecord{}, err
+	}
+	nodes, _ := contextgit.ListNodes(dir)
+	_, _ = lean.WriteIndexAndNodes(dir, nodes)
+	return cp, nil
+}
+
+func (s *Service) BuildSnapshot(dir, stage string) (string, error) {
+	meta, err := codespace.ReadMeta(dir)
+	if err != nil {
+		return "", err
+	}
+	nodes, err := contextgit.ListNodes(dir)
+	if err != nil {
+		return "", err
+	}
+	eff, err := rules.Load(dir)
+	if err != nil {
+		return "", err
+	}
+	return lean.BuildSnapshot(dir, meta, eff.Body, stage, nodes)
+}
+
+func (s *Service) ListThreads(dir string) ([]contextgit.ThreadMeta, error) {
+	return contextgit.ListThreads(dir)
+}
+
+func (s *Service) CreateThread(dir, id, title string, activeNodes []string) (contextgit.ThreadMeta, error) {
+	return contextgit.CreateThread(dir, id, title, activeNodes)
+}
+
+func (s *Service) BuildHandoff(dir, threadID, goal, stage, nextStep string, activeNodes []string) (string, error) {
+	return router.BuildHandoff(dir, threadID, goal, stage, nextStep, activeNodes)
+}
+
+func (s *Service) LoadRules(dir string) (rules.EffectiveRules, error) {
+	return rules.Load(dir)
+}
+
+func (s *Service) ReadCodespaceRulesRaw(dir string) (string, error) {
+	p := filepath.Join(dir, codespace.AIDirName, "rules.md")
+	data, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return "---\nworkflow: standard-feature\nstrict: false\n---\n- Check .ai/index.toon before editing.\n", nil
+	}
+	return string(data), err
+}
+
+func (s *Service) SaveCodespaceRulesRaw(dir, content string) error {
+	if err := codespace.EnsureLayout(dir); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, codespace.AIDirName, "rules.md"), []byte(content), 0o644)
+}
+
+func (s *Service) VerifyGate(dir, stage, summary string, changedFiles []string, exitCode *int, checkpointID string) (rules.GateResult, error) {
+	eff, err := rules.Load(dir)
+	if err != nil {
+		return rules.GateResult{}, err
+	}
+	return rules.VerifyGate(eff, stage, rules.GateEvidence{
+		Summary:      summary,
+		ChangedFiles: changedFiles,
+		ExitCode:     exitCode,
+		CheckpointID: checkpointID,
+	}), nil
+}
+
+func (s *Service) DetectProviders() []providers.Info {
+	return providers.DetectAll()
+}
+
+func (s *Service) LoadRoles(dir string) ([]router.RoleConfig, error) {
+	return router.LoadRoles(dir)
+}
+
+func (s *Service) SaveRoles(dir string, roles []router.RoleConfig) error {
+	return router.SaveRoles(dir, roles)
+}
+
+func (s *Service) RunProviderPrompt(dir, providerID, role, prompt string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	out, err := providers.RunPrompt(ctx, providerID, dir, role, prompt, nil)
+	if err != nil {
+		return out, err
+	}
+	// Deterministic backend auto-checkpoint after every provider turn.
+	_, _ = contextgit.Checkpoint(dir, fmt.Sprintf("auto: %s/%s turn", providerID, role), nil)
+	return out, nil
+}
+
+func (s *Service) ListWorktrees(dir string) ([]worktree.Info, error) {
+	return worktree.List(dir)
+}
+
+func (s *Service) CreateWorktree(dir, threadID, branch string) (worktree.Info, error) {
+	return worktree.Create(dir, threadID, branch)
+}
+
+func (s *Service) CheckUpdate(channel string) (updater.CheckResult, error) {
+	return updater.Check(s.version, channel)
+}
+
+// ListFiles returns up to 300 relative project files (skipping caches and node_modules).
+func (s *Service) ListFiles(root string) ([]string, error) {
+	ignore := map[string]bool{".git": true, "node_modules": true, "dist": true, "bin": true, "target": true}
+	var out []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path != root && ignore[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		out = append(out, filepath.ToSlash(rel))
+		if len(out) >= 300 {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, err
+}
+
+func safeResolve(root, relPath string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Clean(filepath.Join(absRoot, relPath))
+	if target != absRoot && !strings.HasPrefix(strings.ToLower(target), strings.ToLower(absRoot+string(filepath.Separator))) {
+		return "", errors.New("path escapes codespace root")
+	}
+	return target, nil
+}
+
+func (s *Service) ReadFile(root, relPath string) (string, error) {
+	target, err := safeResolve(root, relPath)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 512*1024 {
+		return "", errors.New("file exceeds 512 KB preview limit")
+	}
+	return string(data), nil
+}
+
+func (s *Service) WriteFile(root, relPath, content string) error {
+	target, err := safeResolve(root, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, []byte(content), 0o644)
+}
