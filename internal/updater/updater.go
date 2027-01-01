@@ -69,12 +69,20 @@ func FetchManifest(channel string) (Manifest, error) {
 	if channel == "dev" {
 		url = DevManifestURL
 	}
+	// Bypass GitHub CDN caching on rolling release manifests.
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	url = fmt.Sprintf("%s%st=%d", url, sep, time.Now().UnixMilli())
 	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return Manifest{}, err
 	}
 	req.Header.Set("User-Agent", "aide-updater/0.2")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	resp, err := client.Do(req)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("failed to reach GitHub latest.json: %w", err)
