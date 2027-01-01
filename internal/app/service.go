@@ -28,15 +28,16 @@ import (
 
 // Service exposes AIDE's Phase 1 + Phase 2 capabilities to the Wails v3 frontend.
 type Service struct {
-	version string
+	version  string
+	buildSHA string
 }
 
 // NewService constructs the AIDE application service.
-func NewService(version string) *Service {
+func NewService(version, buildSHA string) *Service {
 	if version == "" {
 		version = "0.2.0-dev"
 	}
-	return &Service{version: version}
+	return &Service{version: version, buildSHA: buildSHA}
 }
 
 // AppInfo describes runtime metadata for the UI header/settings.
@@ -249,7 +250,12 @@ func (s *Service) CreateWorktree(dir, threadID, branch string) (worktree.Info, e
 }
 
 func (s *Service) CheckUpdate(channel string) (updater.CheckResult, error) {
-	return updater.Check(s.version, channel)
+	return updater.Check(s.version, s.buildSHA, channel)
+}
+
+// ApplyUpdate downloads & SHA-256 verifies the latest binary, replaces this exe, and auto-relaunches.
+func (s *Service) ApplyUpdate(channel string) (updater.CheckResult, error) {
+	return updater.ApplyAndRelaunch(s.version, s.buildSHA, channel)
 }
 
 // ListFiles returns up to 300 relative project files (skipping caches and node_modules).

@@ -14,10 +14,13 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-var version = "0.2.0-dev"
+var (
+	version  = "0.2.0-dev"
+	buildSHA = ""
+)
 
 func main() {
-	svc := appservice.NewService(version)
+	svc := appservice.NewService(version, buildSHA)
 
 	distFS, err := fs.Sub(aide.UIAssets, "ui/dist")
 	if err != nil {

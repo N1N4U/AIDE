@@ -1,4 +1,5 @@
-; Inno Setup script for AIDE (Universal Windows AMD64 + ARM64 Online Installer)
+; Inno Setup script for AIDE (Universal Windows AMD64 + ARM64 Online Setup Wizard)
+; Modeled on N1N4U/dcp deploy/dcp-setup.iss — single .exe download, no ports/tunnels.
 #ifndef ReleaseTag
   #define ReleaseTag "dev"
 #endif
@@ -41,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "addpath"; Description: "Add AIDE to user PATH"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "autostart"; Description: "Start AIDE automatically when signing in to Windows"; Flags: unchecked
 
 [Files]
 Source: "..\deploy\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -52,14 +54,22 @@ Name: "{autodesktop}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath('{app}')
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AIDE"; ValueData: """{app}\{#AppExeName}"""; Tasks: autostart
+
+[Run]
+; Launch AIDE checkbox on final Finish page (checked by default)
+Filename: "{app}\{#AppExeName}"; Description: "Open AIDE"; Flags: nowait postinstall skipifsilent
+; Auto-launch AIDE after silent installs/updates
+Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
+  // Cleanly stop any running AIDE process before replacing files so no lock popup appears.
   Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM aide.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
+  Sleep(400);
   Result := '';
 end;
 
@@ -150,6 +160,7 @@ var
   Dlg: TSetupForm;
   Lbl: TNewStaticText;
   ChkData: TNewCheckBox;
+  ChkCache: TNewCheckBox;
   BtnOk: TNewButton;
   BtnCancel: TNewButton;
 begin
@@ -158,7 +169,7 @@ begin
     Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM aide.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if not UninstallSilent then
     begin
-      Dlg := CreateCustomForm(ScaleX(380), ScaleY(160), False, True);
+      Dlg := CreateCustomForm(ScaleX(380), ScaleY(185), False, True);
       try
         Dlg.Caption := 'AIDE Uninstall Options';
         Dlg.Position := poScreenCenter;
@@ -171,10 +182,17 @@ begin
 
         ChkData := TNewCheckBox.Create(Dlg);
         ChkData.Parent := Dlg;
-        ChkData.Caption := 'Delete global AIDE data (registry.db, global rules, config)';
+        ChkData.Caption := 'Delete all AIDE data (settings.json, registry.db, global rules)';
         ChkData.Left := ScaleX(18);
         ChkData.Top := ScaleY(48);
-        ChkData.Width := ScaleX(340);
+        ChkData.Width := ScaleX(344);
+
+        ChkCache := TNewCheckBox.Create(Dlg);
+        ChkCache.Parent := Dlg;
+        ChkCache.Caption := 'Delete local AIDE caches and logs (%LocalAppData%\AIDE)';
+        ChkCache.Left := ScaleX(18);
+        ChkCache.Top := ScaleY(78);
+        ChkCache.Width := ScaleX(344);
 
         BtnOk := TNewButton.Create(Dlg);
         BtnOk.Parent := Dlg;
@@ -182,22 +200,24 @@ begin
         BtnOk.ModalResult := mrOk;
         BtnOk.Default := True;
         BtnOk.Left := ScaleX(196);
-        BtnOk.Top := ScaleY(102);
+        BtnOk.Top := ScaleY(128);
         BtnOk.Width := ScaleX(80);
 
         BtnCancel := TNewButton.Create(Dlg);
         BtnCancel.Parent := Dlg;
-        BtnCancel.Caption := 'Keep';
+        BtnCancel.Caption := 'Skip';
         BtnCancel.ModalResult := mrCancel;
         BtnCancel.Cancel := True;
         BtnCancel.Left := ScaleX(284);
-        BtnCancel.Top := ScaleY(102);
+        BtnCancel.Top := ScaleY(128);
         BtnCancel.Width := ScaleX(80);
 
-        if (Dlg.ShowModal = mrOk) and ChkData.Checked then
+        if Dlg.ShowModal = mrOk then
         begin
-          DelTree(ExpandConstant('{userappdata}\AIDE'), True, True, True);
-          DelTree(ExpandConstant('{localappdata}\AIDE'), True, True, True);
+          if ChkData.Checked then
+            DelTree(ExpandConstant('{userappdata}\AIDE'), True, True, True);
+          if ChkCache.Checked then
+            DelTree(ExpandConstant('{localappdata}\AIDE'), True, True, True);
         end;
       finally
         Dlg.Free;

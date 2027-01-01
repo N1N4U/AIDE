@@ -84,8 +84,9 @@ jobs:
           GOARCH: ${{ matrix.arch }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.2.0-dev+$("${{ github.sha }}".Substring(0,7))" }
-          go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X main.version=$ver" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide
+          $shortSha = "${{ github.sha }}".Substring(0,7)
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.2.0-dev+$shortSha" }
+          go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X main.version=$ver -X main.buildSHA=$shortSha" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide
       - uses: actions/upload-artifact@v4
         with:
           name: aide-windows-${{ matrix.arch }}-exe

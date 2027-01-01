@@ -681,10 +681,16 @@ function renderModal(): string {
   } else {
     sBody = `
       <div class="ds-tile">
-        <div class="row"><b>AIDE v${esc(state.version)}</b><span class="spacer"></span><button class="ds-btn ds-btn-sm" id="btn-check-update">Check Dev Updates</button></div>
+        <div class="row">
+          <b>AIDE v${esc(state.version)}</b>
+          <span class="spacer"></span>
+          <button class="ds-btn ds-btn-sm" id="btn-check-update">Check Updates</button>
+          ${state.updateInfo?.update_available ? `<button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-apply-update">Update &amp; Restart</button>` : ''}
+        </div>
         ${state.updateInfo ? `
-          <div class="muted" style="font-size:12px">Latest: <b>${esc(state.updateInfo.latest_version)}</b> · ${state.updateInfo.update_available ? 'Update available!' : 'Up to date'}</div>
-        ` : `<div class="faint" style="font-size:11.5px">Checks GitHub Releases latest.json with SHA-256 verification.</div>`}
+          <div class="muted" style="font-size:12px">Latest: <b>${esc(state.updateInfo.latest_version)}</b> · ${state.updateInfo.update_available ? '<span style="color:var(--ds-green)">Update available</span>' : 'Up to date'}</div>
+          ${state.updateInfo.notes ? `<pre class="code-block" style="max-height:140px">${esc(state.updateInfo.notes)}</pre>` : ''}
+        ` : `<div class="faint" style="font-size:11.5px">Checks GitHub Releases latest.json, verifies SHA-256, replaces aide.exe, and auto-reopens AIDE.</div>`}
       </div>
       <div class="ds-tile">
         <div class="row"><b>Global Settings File</b><span class="spacer"></span><button class="ds-btn ds-btn-sm" id="btn-reset-layout">Reset Layout</button></div>
@@ -970,8 +976,23 @@ function bindEvents(root: HTMLElement) {
     await refreshAll();
   });
   root.querySelector('#btn-check-update')?.addEventListener('click', async () => {
-    state.updateInfo = await call<UpdateResult>('CheckUpdate', 'dev');
+    try {
+      state.updateInfo = await call<UpdateResult>('CheckUpdate', 'dev');
+      state.statusText = state.updateInfo.update_available ? `Update available: ${state.updateInfo.latest_version}` : 'Up to date';
+    } catch (e) {
+      state.statusText = `Update check failed: ${e}`;
+    }
     render();
+  });
+  root.querySelector('#btn-apply-update')?.addEventListener('click', async () => {
+    state.statusText = 'Downloading & verifying update… AIDE will restart automatically.';
+    render();
+    try {
+      await call<UpdateResult>('ApplyUpdate', 'dev');
+    } catch (e) {
+      state.statusText = `Update failed: ${e}`;
+      render();
+    }
   });
 
   // Composer
