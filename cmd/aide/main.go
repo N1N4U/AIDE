@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -62,6 +63,43 @@ func main() {
 			return
 		}
 		switch r.URL.Path {
+		case "/desktop/attach-files", "/desktop/attach-folder":
+			var req struct{ Dir string }
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+				_ = json.NewEncoder(w).Encode(rpcResponse{Error: "Invalid workspace selection"})
+				return
+			}
+			folder := r.URL.Path == "/desktop/attach-folder"
+			dialog := wailsApp.Dialog.OpenFile().AttachToWindow(window).SetDirectory(req.Dir).
+				SetTitle("Select workspace attachments").CanChooseFiles(!folder).CanChooseDirectories(folder)
+			var paths []string
+			var err error
+			if folder {
+				var path string
+				path, err = dialog.PromptForSingleSelection()
+				if path != "" {
+					paths = []string{path}
+				}
+			} else {
+				paths, err = dialog.PromptForMultipleSelection()
+			}
+			if err == nil {
+				for i, path := range paths {
+					paths[i], err = filepath.Rel(req.Dir, path)
+					if err != nil {
+						break
+					}
+				}
+			}
+			if err == nil {
+				paths, err = svc.ValidateAttachments(req.Dir, paths)
+			}
+			if err != nil {
+				_ = json.NewEncoder(w).Encode(rpcResponse{Error: err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rpcResponse{OK: true, Data: paths})
+			return
 		case "/desktop/folder":
 			path, err := wailsApp.Dialog.OpenFile().CanChooseFiles(false).CanChooseDirectories(true).
 				SetTitle("Select a codespace folder").PromptForSingleSelection()

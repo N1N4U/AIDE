@@ -6,7 +6,7 @@ type RPC = <T>(method: string, ...args: unknown[]) => Promise<T>;
 type View = { container: HTMLElement; terminal: Terminal; fit: FitAddon; observer: ResizeObserver; close: () => void };
 const views = new Map<string, View>();
 
-export function mountTerminal(host: HTMLElement, key: string, dir: string, call: RPC) {
+export function mountTerminal(host: HTMLElement, key: string, dir: string, call: RPC, folder = ".", worktree = "") {
   let view = views.get(key);
   if (!view) {
     const container = document.createElement('div');
@@ -23,7 +23,7 @@ export function mountTerminal(host: HTMLElement, key: string, dir: string, call:
     let closed = false;
     let timer: number | undefined;
     let writes = Promise.resolve<unknown>(undefined);
-    const connection = call<string>('OpenTerminal', dir);
+    const connection = call<string>('OpenWorkspaceTerminal', dir, folder, worktree);
     const report = (error: unknown) => { if (!closed) terminal.writeln('\r\n' + String(error)); };
     terminal.onData(data => {
       writes = writes.then(async () => {

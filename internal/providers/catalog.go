@@ -1,0 +1,186 @@
+package providers
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/N1N4U/AIDE/internal/proc"
+)
+
+type Model struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Efforts []string `json:"efforts,omitempty"`
+}
+
+type Catalog struct {
+	Models  []Model `json:"models"`
+	Account string  `json:"account,omitempty"`
+}
+
+var catalogID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,180}$`)
+
+func DiscoverModels(provider string) (Catalog, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	switch provider {
+	case "codex":
+		return codexCatalog(ctx)
+	case "opencode", "antigravity":
+		command := provider
+		if provider == "antigravity" {
+			command = "agy"
+		}
+		cmd := exec.CommandContext(ctx, command, "models")
+		proc.HideWindow(cmd)
+		data, err := cmd.Output()
+		if err != nil {
+			return Catalog{}, err
+		}
+		out := Catalog{Models: []Model{}}
+		seen := make(map[string]bool)
+		modelIndex := make(map[string]int)
+		for _, line := range strings.Split(string(data), "\n") {
+			id, name, _ := strings.Cut(strings.TrimSpace(line), "\t")
+			if !catalogID.MatchString(id) || seen[id] || (provider == "opencode" && !strings.Contains(id, "/")) {
+				continue
+			}
+			seen[id] = true
+			if provider == "antigravity" {
+				for _, effort := range []string{"xhigh", "medium", "high", "low", "max", "none"} {
+					if base, ok := strings.CutSuffix(id, "-"+effort); ok {
+						index, exists := modelIndex[base]
+						if !exists {
+							index = len(out.Models)
+							modelIndex[base] = index
+							label, _, _ := strings.Cut(name, " (")
+							if label == "" {
+								label = base
+							}
+							out.Models = append(out.Models, Model{ID: base, Name: label})
+						}
+						out.Models[index].Efforts = append(out.Models[index].Efforts, effort)
+						id = ""
+						break
+					}
+				}
+				if id == "" {
+					continue
+				}
+			}
+			if name == "" {
+				name = id
+			}
+			out.Models = append(out.Models, Model{ID: id, Name: name})
+		}
+		if len(out.Models) == 0 {
+			return Catalog{}, errors.New("provider returned no models")
+		}
+		return out, nil
+	case "claude", "gemini":
+		return Catalog{Models: []Model{}}, nil
+	default:
+		return Catalog{}, errors.New("unknown provider")
+	}
+}
+
+func codexCatalog(ctx context.Context) (Catalog, error) {
+	cmd := exec.CommandContext(ctx, "codex", "app-server")
+	proc.HideWindow(cmd)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return Catalog{}, err
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return Catalog{}, err
+	}
+	defer out.Close()
+	if err := cmd.Start(); err != nil {
+		return Catalog{}, err
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	scan := bufio.NewScanner(out)
+	scan.Buffer(make([]byte, 65536), 4*1024*1024)
+	enc := json.NewEncoder(in)
+	id := 0
+	request := func(method string, params any, result any) error {
+		id++
+		if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+			return err
+		}
+		for scan.Scan() {
+			var msg acpEnvelope
+			if json.Unmarshal(scan.Bytes(), &msg) != nil || string(msg.ID) != fmt.Sprint(id) {
+				continue
+			}
+			if msg.Error != nil {
+				return fmt.Errorf("%s: %s", method, msg.Error.Message)
+			}
+			return json.Unmarshal(msg.Result, result)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := scan.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("Codex closed the connection during %s", method)
+	}
+	var ack json.RawMessage
+	if err := request("initialize", map[string]any{"clientInfo": map[string]string{"name": "aide", "version": "0.2.0"}}, &ack); err != nil {
+		return Catalog{}, err
+	}
+	if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
+		return Catalog{}, err
+	}
+	catalog := Catalog{Models: []Model{}}
+	var account struct{ Account *struct{ Type string } }
+	if request("account/read", map[string]bool{"refreshToken": false}, &account) == nil && account.Account != nil {
+		catalog.Account = account.Account.Type
+	}
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		var result struct {
+			Data []struct {
+				Model                     string
+				DisplayName               string
+				SupportedReasoningEfforts []struct{ ReasoningEffort string }
+			}
+			NextCursor string
+		}
+		params := map[string]any{"limit": 100}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		if err := request("model/list", params, &result); err != nil {
+			return Catalog{}, err
+		}
+		for _, row := range result.Data {
+			if row.Model == "" {
+				continue
+			}
+			model := Model{ID: row.Model, Name: row.DisplayName}
+			if model.Name == "" {
+				model.Name = model.ID
+			}
+			for _, effort := range row.SupportedReasoningEfforts {
+				model.Efforts = append(model.Efforts, effort.ReasoningEffort)
+			}
+			catalog.Models = append(catalog.Models, model)
+		}
+		if result.NextCursor == "" || result.NextCursor == cursor {
+			break
+		}
+		cursor = result.NextCursor
+	}
+	return catalog, nil
+}

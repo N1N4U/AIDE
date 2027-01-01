@@ -233,6 +233,11 @@ func (s *Service) SaveRoles(dir string, roles []router.RoleConfig) error {
 }
 
 func (s *Service) RunProviderPrompt(dir, providerID, role, prompt string) (string, error) {
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	out, err := providers.RunPrompt(ctx, providerID, dir, role, prompt, nil)
@@ -249,7 +254,21 @@ func (s *Service) ListWorktrees(dir string) ([]worktree.Info, error) {
 }
 
 func (s *Service) CreateWorktree(dir, threadID, branch string) (worktree.Info, error) {
-	return worktree.Create(dir, threadID, branch)
+	if !validThread.MatchString(threadID) {
+		return worktree.Info{}, errors.New("invalid thread ID")
+	}
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return worktree.Info{}, err
+	}
+	defer root.Close()
+	if err := threadIsAvailable(root, threadID); err != nil {
+		return worktree.Info{}, err
+	}
+	if err := root.MkdirAll(".ai/cache/worktrees", 0755); err != nil {
+		return worktree.Info{}, err
+	}
+	return worktree.Create(root.Name(), threadID, branch)
 }
 
 func (s *Service) CheckUpdate(channel string) (updater.CheckResult, error) {
@@ -503,4 +522,50 @@ func (s *Service) DeleteWorkspaceEntry(dir, entry string) error {
 	}
 	defer root.Close()
 	return root.Remove(entry)
+}
+func (s *Service) DiscoverProviderModels(provider string) (providers.Catalog, error) {
+	return providers.DiscoverModels(provider)
+}
+func (s *Service) InstallProviderPackage(provider string) error {
+	var pkg string
+	switch provider {
+	case "codex":
+		pkg = "@openai/codex"
+	case "claude":
+		pkg = "@anthropic-ai/claude-code"
+	case "gemini":
+		pkg = "@google/gemini-cli"
+	case "opencode":
+		pkg = "@opencode/cli"
+	default:
+		return errors.New("this runtime uses its own installer")
+	}
+	if !turnLock.TryLock() {
+		return errors.New("finish the active turn before changing provider runtimes")
+	}
+	defer turnLock.Unlock()
+	if _, err := exec.LookPath("npm"); err != nil {
+		return errors.New("npm is required to install this provider")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "cmd.exe", "/d", "/c", "npm", "install", "-g", pkg+"@latest")
+	} else {
+		cmd = exec.CommandContext(ctx, "npm", "install", "-g", pkg+"@latest")
+	}
+	proc.HideWindow(cmd)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		detail := strings.TrimSpace(string(output))
+		if len(detail) > 1600 {
+			detail = detail[len(detail)-1600:]
+		}
+		return fmt.Errorf("provider installation: %w %s", err, detail)
+	}
+	return nil
 }

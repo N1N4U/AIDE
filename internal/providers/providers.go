@@ -119,25 +119,29 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	}
 	switch providerID {
 	case "codex":
-		args = []string{"exec", "--json"}
+		args = []string{"exec", "--json", "--skip-git-repo-check"}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
 		if effort != "" {
 			switch effort {
-			case "low", "medium", "high", "xhigh":
-				args = append(args, "--config", "model_reasoning_effort="+fmt.Sprintf("%q", effort))
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+				args = append(args, "--effort", effort)
 			default:
 				return "", fmt.Errorf("unsupported Codex reasoning effort %q", effort)
 			}
 		}
-		args = append(args, "--", prompt)
+		args = append(args, "-")
 	case "opencode":
 		args = []string{"run", "--format", "json"}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
 		args = append(args, "--", prompt)
+	case "claude", "gemini":
+		if model != "" {
+			args = append([]string{"--model", model}, args...)
+		}
 	}
 
 	emit := func(typ, text string) {
@@ -156,6 +160,9 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	cmd := exec.CommandContext(ctx, lp, args...)
 	proc.HideWindow(cmd)
 	cmd.Dir = workDir
+	if providerID == "codex" {
+		cmd.Stdin = strings.NewReader(prompt)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -172,6 +179,9 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	for sc.Scan() {
 		line := sc.Text() + "\n"
 		if providerID == "codex" || providerID == "opencode" {
+			if activity := toolActivity(providerID, sc.Bytes()); activity != "" {
+				emit("activity", activity)
+			}
 			line = assistantEvent(providerID, sc.Bytes())
 			if line == "" {
 				continue
@@ -201,6 +211,40 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	}
 	emit("turn_completed", "ok")
 	return full.String(), nil
+}
+
+func toolActivity(provider string, data []byte) string {
+	var event struct {
+		Type string
+		Item struct{ Type, Status string }
+	}
+	if json.Unmarshal(data, &event) != nil {
+		return ""
+	}
+	if provider == "opencode" && event.Type == "tool_use" {
+		return "Tool activity completed"
+	}
+	if provider == "codex" {
+		switch event.Type {
+		case "item.started", "item.completed":
+			if event.Item.Type == "command_execution" {
+				if event.Type == "item.started" {
+					return "Command started"
+				}
+				if event.Item.Status == "failed" {
+					return "Command failed"
+				}
+				return "Command completed"
+			}
+			if event.Item.Type == "file_change" && event.Type == "item.completed" {
+				return "File change reported"
+			}
+			if event.Item.Type == "mcp_tool_call" && event.Type == "item.completed" {
+				return "MCP tool activity completed"
+			}
+		}
+	}
+	return ""
 }
 
 func assistantEvent(provider string, data []byte) string {

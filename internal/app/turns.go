@@ -25,6 +25,7 @@ type runningTurn struct {
 	cancel     context.CancelFunc
 	text       strings.Builder
 	permission *pendingPermission
+	activity   []string
 }
 
 type PermissionCard struct {
@@ -90,6 +91,17 @@ func (s *Service) ReadTurnProgress(dir, thread string) string {
 	return turn.text.String()
 }
 
+func (s *Service) ReadTurnActivity(dir, thread string) []string {
+	active, ok := turnProgress.Load(dir + "\x00" + thread)
+	if !ok {
+		return nil
+	}
+	turn := active.(*runningTurn)
+	turn.mu.Lock()
+	defer turn.mu.Unlock()
+	return append([]string(nil), turn.activity...)
+}
+
 func (s *Service) CancelThreadTurn(dir, thread string) {
 	if active, ok := turnProgress.Load(dir + "\x00" + thread); ok {
 		active.(*runningTurn).cancel()
@@ -97,11 +109,13 @@ func (s *Service) CancelThreadTurn(dir, thread string) {
 }
 
 type ChatMessage struct {
-	ID       string `json:"id"`
-	Role     string `json:"role"`
-	Text     string `json:"text"`
-	Time     string `json:"time"`
-	Provider string `json:"provider,omitempty"`
+	Activity    []string `json:"activity,omitempty"`
+	Attachments []string `json:"attachments,omitempty"`
+	ID          string   `json:"id"`
+	Role        string   `json:"role"`
+	Text        string   `json:"text"`
+	Time        string   `json:"time"`
+	Provider    string   `json:"provider,omitempty"`
 }
 
 type ThreadTurn struct {
@@ -147,7 +161,7 @@ func (s *Service) LoadThreadMessages(dir, thread string) ([]ChatMessage, error) 
 	return messages, nil
 }
 
-func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effort string) (ThreadTurn, error) {
+func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effort string, attachments []string) (ThreadTurn, error) {
 	if !turnLock.TryLock() {
 		return ThreadTurn{}, errors.New("another provider turn is running")
 	}
@@ -162,6 +176,9 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		return result, err
 	}
 	defer root.Close()
+	if err := threadIsAvailable(root, thread); err != nil {
+		return result, err
+	}
 	history, err := s.LoadThreadMessages(dir, thread)
 	if err != nil {
 		return result, err
@@ -196,6 +213,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			}
 		}
 	}
+	contextEnd := input.Len()
 	start := len(history)
 	for budget := 24000; start > 0; {
 		budget -= len(history[start-1].Text)
@@ -206,16 +224,30 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	}
 	for _, message := range history[start:] {
 		fmt.Fprintf(&input, "\n\nPrevious %s message\n%s", message.Role, message.Text)
+		if len(message.Attachments) > 0 {
+			fmt.Fprintf(&input, "\nAttached paths: %q", message.Attachments)
+		}
 	}
+	requestStart := input.Len()
 	var titleMeta contextgit.ThreadMeta
 	if data, err := root.ReadFile(metaPath); err == nil {
 		_ = json.Unmarshal(data, &titleMeta)
 	}
-	wantsTitle := titleMeta.Title == "New Thread"
+	wantsTitle := titleMeta.Title == "New Thread" || titleMeta.Retitle
 	if wantsTitle {
 		input.WriteString("\n\nFor this new thread, put a short descriptive title on the first line starting with AIDE-TITLE: in your answer. Then respond normally. Do not include secrets or paths in the title.")
 	}
 	fmt.Fprintf(&input, "\n\nCurrent user request\n%s", prompt)
+	if len(attachments) > 20 {
+		return result, errors.New("attach at most 20 paths")
+	}
+	if len(attachments) > 0 {
+		content, err := s.attachmentContext(dir, attachments)
+		if err != nil {
+			return result, err
+		}
+		input.WriteString(content)
+	}
 
 	if err := root.MkdirAll(strings.TrimSuffix(path, "messages.jsonl"), 0755); err != nil {
 		return result, err
@@ -227,7 +259,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	defer file.Close()
 	encoder := json.NewEncoder(file)
 	now := time.Now()
-	user := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "user", Text: prompt, Time: now.Format("15:04")}
+	user := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "user", Text: prompt, Attachments: attachments, Time: now.Format("15:04")}
 	if err := encoder.Encode(user); err != nil {
 		return result, err
 	}
@@ -274,7 +306,21 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		active.text.WriteString(text)
 	}
 
+	var antigravitySession string
+	sessionPath := ".ai/cache/" + thread + ".agy-session"
 	if provider == "antigravity" {
+		selection := providers.ACPSelection{Model: model, Effort: effort, OnSession: func(id string) {
+			antigravitySession = id
+		}}
+		if last := len(history) - 1; last >= 0 && history[last].Role == "assistant" && history[last].Provider == provider {
+			if data, err := root.ReadFile(sessionPath); err == nil {
+				var previous struct{ ID, MessageID string }
+				if json.Unmarshal(data, &previous) == nil && previous.MessageID == history[last].ID {
+					selection.ResumeID = previous.ID
+					selection.ResumePrompt = input.String()[:contextEnd] + input.String()[requestStart:]
+				}
+			}
+		}
 		err = providers.RunAntigravity(ctx, dir, input.String(), onText, func(req providers.PermissionRequest) string {
 			pending := &pendingPermission{card: PermissionCard{ID: uuid.NewString(), Title: req.Title, Question: req.Question, Options: req.Options}, selected: make(chan string, 1)}
 			active.mu.Lock()
@@ -286,11 +332,17 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			case <-ctx.Done():
 				return ""
 			}
-		})
+		}, selection)
 	} else {
 		_, err = providers.RunPrompt(ctx, provider, dir, role, input.String(), func(event providers.CanonicalEvent) {
 			if event.Type == "text_delta" {
 				onText(event.Text)
+			} else if event.Type == "activity" {
+				active.mu.Lock()
+				if len(active.activity) < 60 {
+					active.activity = append(active.activity, event.Text)
+				}
+				active.mu.Unlock()
 			}
 		}, model, effort)
 	}
@@ -309,6 +361,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	now = time.Now()
 	if generatedTitle != "" {
 		titleMeta.Title = generatedTitle
+		titleMeta.Retitle = false
 		titleMeta.UpdatedAt = now.UTC().Format(time.RFC3339)
 		if data, err := json.MarshalIndent(titleMeta, "", "  "); err == nil {
 			if err := root.WriteFile(metaPath, append(data, '\n'), 0644); err != nil {
@@ -318,10 +371,17 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	}
 	active.mu.Lock()
 	output := active.text.String()
+	activity := append([]string(nil), active.activity...)
 	active.mu.Unlock()
-	assistant := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "assistant", Text: output, Time: now.Format("15:04"), Provider: provider}
+	assistant := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "assistant", Text: output, Activity: activity, Time: now.Format("15:04"), Provider: provider}
 	if err := encoder.Encode(assistant); err != nil {
 		return result, err
+	}
+	if antigravitySession != "" {
+		data, err := json.Marshal(struct{ ID, MessageID string }{antigravitySession, assistant.ID})
+		if err == nil && root.MkdirAll(".ai/cache", 0700) == nil {
+			_ = root.WriteFile(sessionPath, data, 0600)
+		}
 	}
 	result.Messages = append(history, user, assistant)
 	if _, err := s.Checkpoint(dir, "auto: "+provider+"/"+role+" turn", nil); err != nil {
@@ -339,7 +399,7 @@ func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.Thre
 	}
 	defer root.Close()
 	if parent != "" && parent != "default" {
-		if _, err := root.Stat(".ai/threads/" + parent + "/meta.json"); err != nil {
+		if err := threadIsAvailable(root, parent); err != nil {
 			return contextgit.ThreadMeta{}, err
 		}
 	}

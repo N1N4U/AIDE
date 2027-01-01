@@ -101,6 +101,11 @@ type DriftReport struct {
 
 // ThreadMeta is stored at .ai/threads/<id>/meta.json.
 type ThreadMeta struct {
+	Pinned          bool     `json:"pinned,omitempty"`
+	Unread          bool     `json:"unread,omitempty"`
+	Archived        bool     `json:"archived,omitempty"`
+	Deleted         bool     `json:"deleted,omitempty"`
+	Retitle         bool     `json:"retitle,omitempty"`
 	ParentID        string   `json:"parent_id,omitempty"`
 	ID              string   `json:"id"`
 	Title           string   `json:"title"`

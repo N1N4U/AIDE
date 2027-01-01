@@ -23,7 +23,7 @@ async function call<T>(method: string, ...args: unknown[]): Promise<T> {
 type CodespaceEntry = { id: string; name: string; path: string; updated_at: string };
 type GraphNode = { id: string; status: string; files?: string[]; edges_out?: string[]; last_checkpoint?: string; body: string };
 type CommitRecord = { id: string; message: string; git_sha?: string; created_at: string; modified?: string[]; added?: string[]; deleted?: string[] };
-type ThreadMeta = { id: string; title: string; parent_id?: string; active_nodes?: string[] };
+type ThreadMeta = { pinned?: boolean; unread?: boolean; archived?: boolean; deleted?: boolean; retitle?: boolean; id: string; title: string; parent_id?: string; active_nodes?: string[] };
 type ProviderInfo = { id: string; name: string; binary: string; installed: boolean; version?: string };
 type RoleConfig = { role: string; provider: string; model?: string; notes?: string };
 type ShellResult = { command: string; exit_code: number; output: string; fts_ref?: string };
@@ -36,7 +36,7 @@ type StatusResp = {
   rules: { workflow: string; strict: boolean; pipeline?: string[]; body: string };
 };
 
-type ChatMsg = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
+type ChatMsg = { activity?: string[]; attachments?: string[]; id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
 type OpenTab = { untitled?: boolean; path: string; content: string; original: string };
 type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
 type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
@@ -77,10 +77,12 @@ const state = {
   expandedFolders: new Set<string>(['src', 'internal', 'ui', 'cmd']),
   activeDir: '',
   activeThreadId: '',
+  showArchived: false,
   sidebarQuery: '',
   fileQuery: '',
   status: null as StatusResp | null,
   commits: [] as CommitRecord[],
+  worktrees: [] as {path: string; branch: string}[],
   files: [] as string[],
   openTabs: [] as OpenTab[],
   activeFile: '',
@@ -99,7 +101,7 @@ const state = {
   settingsTab: 'general' as 'general' | 'about' | 'environments' | 'console' | 'notifications' | 'keybindings' | 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updating: '',
   updateInfo: null as UpdateResult | null,
-  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean; thread?: string; dir?: string }
+  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean; thread?: string; dir?: string; root?: boolean }
 };
 
 function esc(s: string): string {
@@ -194,10 +196,8 @@ let providerScan: Promise<void> | undefined;
 function loadProviders() {
   providerScan ??= call<ProviderInfo[]>('DetectProviders').then(providers => {
     state.providers = providers || [];
-    const ready = state.providers.find(provider => provider.installed);
-    if (ready && !state.providers.some(provider => provider.id === state.selectedProvider && provider.installed)) {
-      state.selectedProvider = ready.id;
-    }
+    const ready = readyProviders();
+    if (!ready.some(provider => provider.id === state.selectedProvider)) state.selectedProvider = ready[0]?.id || '';
     render();
   }).catch(() => { providerScan = undefined; });
 }
@@ -238,13 +238,14 @@ async function refreshAll() {
       void call<StatusResp>('GetStatus', dir).then(status => {
         if (state.activeDir === dir) { state.status = status; render(); }
       }).catch(error => { if (state.activeDir === dir) toast(String(error), 'error'); });
-      const [commits, files, rules, roles, messages] = await Promise.all([
+      const [commits, files, rules, roles, messages, worktrees] = await Promise.all([
         call<CommitRecord[]>('ListCommits', dir),
         call<string[]>('ListFiles', dir), call<string>('ReadCodespaceRulesRaw', dir),
         call<RoleConfig[]>('LoadRoles', dir), call<ChatMsg[]>('LoadThreadMessages', dir, thread),
+        call<typeof state.worktrees>('ListWorktrees', dir).catch(() => []),
       ]);
       if (threadKey() !== key) return;
-      Object.assign(state, { commits: commits || [], files: files || [], rulesRaw: rules, roles: roles || [] });
+      Object.assign(state, { commits: commits || [], worktrees: worktrees || [], files: files || [], rulesRaw: rules, roles: roles || [] });
       state.messages[key] = messages || [];
 
     }
@@ -282,16 +283,12 @@ async function openFile(relPath: string) {
 function renderSidebar(): string {
   const c = state.sidebarCollapsed;
   const q = state.sidebarQuery.trim().toLowerCase();
-  const list = state.codespaces.filter((cs) => {
-    if (!q) return true;
-    if (cs.name.toLowerCase().includes(q)) return true;
-    return (state.threadsByDir[cs.path] || []).some((t) => (t.title || t.id).toLowerCase().includes(q));
-  });
+  const list = state.codespaces.filter(cs => cs.name.toLowerCase().includes(q));
 
   return `
     <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
       <div class="frame-header">
-        <span class="crumb-current">${c ? `<button class="icon-btn" id="expand-codespaces" aria-label="Expand codespaces">${icons.folder}</button>` : `Codespaces <span class="codespace-count">${state.codespaces.length}</span>`}</span>
+        <span class="crumb-current">${c ? `<button class="icon-btn" id="expand-codespaces" aria-label="Expand codespaces">${icons.folder}</button>` : `Codespaces`}</span>
         ${c ? '' : `<button class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar">${icons.panelClose}</button>`}
       </div>
 
@@ -301,6 +298,7 @@ function renderSidebar(): string {
             <input class="ds-input" id="sidebar-search" value="${esc(state.sidebarQuery)}" placeholder="Search..." style="padding-left:28px" />
             <span class="faint" style="position:absolute;left:9px;top:9px;pointer-events:none;display:flex">${icons.search}</span>
           </div>
+          <button class="icon-btn ${state.showArchived ? 'is-active' : ''}" id="toggle-archived" aria-pressed="${state.showArchived}" title="Show archived and deleted threads">${icons.thread}</button>
           <button class="icon-btn" id="btn-open-cs-modal" title="Open / Init Codespace" style="border-color:var(--ds-border);background:var(--ds-subtle)">${icons.plus}</button>
         </div>
       `}
@@ -362,7 +360,50 @@ function renderSidebar(): string {
   `;
 }
 
+type ProviderCatalog = { models: { id: string; name: string; efforts?: string[] }[]; account?: string };
+const catalogs: Record<string, ProviderCatalog> = {};
+const catalogState: Record<string, string> = {};
+const configuredProviders = new Set<string>();
+try {
+  for (const id of JSON.parse(localStorage.getItem('aide.providers') || '[]')) configuredProviders.add(id);
+} catch { /* use empty setup */ }
 const providerModels: Record<string, string> = {};
+const customModels: Record<string, string[]> = {};
+try { Object.assign(customModels, JSON.parse(localStorage.getItem('aide.customModels') || '{}')); } catch { /* no custom models */ }
+let addingProviders = false;
+let providerPackageBusy = "";
+const installedByAide = new Set<string>();
+try { for (const id of JSON.parse(localStorage.getItem("aide.installedProviders") || "[]")) installedByAide.add(id); } catch { /* empty history */ }
+function readyProviders() { return state.providers.filter(provider => provider.installed && configuredProviders.has(provider.id)); }
+function loadCatalog(id: string, force = false) {
+  if (!id || catalogState[id] === 'Loading models...' || (!force && catalogs[id])) return;
+  catalogState[id] = 'Loading models...';
+  void call<ProviderCatalog>('DiscoverProviderModels', id).then(catalog => {
+    catalogs[id] = catalog;
+    catalogState[id] = '';
+  }).catch(error => { catalogState[id] = String(error); }).finally(render);
+}
+let attachmentMenu = false;
+const attachmentDrafts = new Map<string, string[]>();
+function currentAttachments() { return attachmentDrafts.get(threadKey()) || []; }
+async function chooseAttachments(folder: boolean) {
+  if (!state.activeDir) return;
+  const key = threadKey();
+  const dir = state.activeDir;
+  attachmentMenu = false;
+  render();
+  try {
+    const response = await fetch(folder ? '/desktop/attach-folder' : '/desktop/attach-files', {
+      method: 'POST', body: JSON.stringify({ dir }),
+    });
+    const result = await response.json();
+    if (!result.ok) throw new Error(result.error);
+    attachmentDrafts.set(key, [...new Set([...(attachmentDrafts.get(key) || []), ...(result.data || [])])].slice(0,20));
+    render();
+  } catch (error) { toast(String(error), 'error'); }
+}
+let threadDialog: { dir: string; id: string; title: string; action: 'trash' | 'rename' } | undefined;
+
 let inspectedProvider = "";
 let updatingAntigravity = false;
 let pickerOpen = false;
@@ -379,28 +420,37 @@ async function createThread(dir: string, parent: string) {
 }
 function renderThreadTree(dir: string, threads: ThreadMeta[], current: boolean, parent = '', depth = 0): string {
   if (depth > 12) return '';
-  return threads.filter(thread => (thread.parent_id || '') === parent).map(thread => {
+  return threads.filter(thread => ((!thread.deleted && !thread.archived) || state.showArchived) && (thread.parent_id || '') === parent).sort((a,b) => Number(!!b.pinned) - Number(!!a.pinned)).map(thread => {
     const active = current && state.activeThreadId === thread.id;
-    return `<div class="thread-row ${active ? 'is-active' : ''}" style="margin-left:${depth * 14}px" data-select-thread="${esc(dir)}::${esc(thread.id)}"><span class="thread-branch" aria-hidden="true">${icons.thread}</span><span class="cs-name">${esc(thread.title || thread.id)}</span><button class="icon-btn sm" data-new-thread="${esc(dir)}" data-parent-thread="${esc(thread.id)}" aria-label="New subthread">+</button></div>${renderThreadTree(dir, threads, current, thread.id, depth + 1)}`;
+    return `<div class="thread-row ${active ? 'is-active' : ''}" style="margin-left:${depth * 14}px" data-select-thread="${esc(dir)}::${esc(thread.id)}"><span class="thread-branch" aria-hidden="true">${icons.thread}</span><span class="cs-name">${thread.pinned ? '&#9733; ' : ''}${esc(thread.title || thread.id)}${thread.deleted ? ' (deleted)' : thread.archived ? ' (archived)' : ''}${thread.unread ? ' &bull;' : ''}</span><button class="icon-btn sm" data-new-thread="${esc(dir)}" data-parent-thread="${esc(thread.id)}" aria-label="New subthread">+</button></div>${renderThreadTree(dir, threads, current, thread.id, depth + 1)}`;
   }).join('');
 }
 function renderProviderPicker() {
   const provider = state.providers.find(item => item.id === state.selectedProvider);
   const selection = providerModels[state.selectedProvider] || '';
   const codex = state.selectedProvider === 'codex';
-  const models = codex ? ['', 'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] : [''];
+  const antigravity = state.selectedProvider === 'antigravity';
+  const available = readyProviders();
+  if (!available.length) return '<button class="ds-btn" id="setup-chat-provider">Set up a provider</button>';
+  const catalog = catalogs[state.selectedProvider];
+  const discovered = catalog?.models || [];
+  const custom = (customModels[state.selectedProvider] || []).filter(id => !discovered.some(model => model.id === id));
+  const models = [{ id: '', name: 'Provider default' }, ...discovered, ...custom.map(id => ({ id, name: id }))];
+  const efforts = catalog?.models.find(model => model.id === selection)?.efforts || [];
+  const reasoning = efforts.length ? efforts : codex ? ['low', 'medium', 'high', 'xhigh'] : [];
   return `<div class="provider-picker">
-    <button class="ds-btn" id="provider-picker-trigger" aria-expanded="${pickerOpen}">${esc(provider?.name || state.selectedProvider)} &middot; ${esc(selection || 'Default')}${codex && codexEffort ? ' &middot; ' + esc(codexEffort) : ''}</button>
+    <button class="ds-btn" id="provider-picker-trigger" aria-expanded="${pickerOpen}">${esc(provider?.name || state.selectedProvider)} &middot; ${esc(models.find(model => model.id === selection)?.name || selection || 'Default')}${(codex || antigravity) && codexEffort ? ' &middot; ' + esc(codexEffort) : ''}</button>
     ${pickerOpen ? `<div class="provider-popover" aria-label="Provider and model selection">
       <nav class="provider-picker-rail" aria-label="Providers">
-        ${state.providers.map(item => `<button class="tab-btn ${item.id === state.selectedProvider ? 'is-active' : ''}" title="${esc(item.name)}" data-pick-provider="${esc(item.id)}" ${item.installed ? '' : 'disabled'}>${esc(item.name)}</button>`).join('')}
+        ${available.map(item => `<button class="tab-btn ${item.id === state.selectedProvider ? 'is-active' : ''}" title="${esc(item.name)}" data-pick-provider="${esc(item.id)}" ${item.installed ? '' : 'disabled'}>${esc(item.name)}</button>`).join('')}
 
       </nav>
       <section class="provider-picker-models"><input id="model-search" class="ds-input" placeholder="Search models" aria-label="Search models">
-        ${models.map(model => `<button class="tab-btn ${model === selection ? 'is-active' : ''}" data-pick-model="${esc(model)}">${esc(model || 'Provider default')}</button>`).join('')}
+        ${catalogState[state.selectedProvider] ? `<small class="muted">${esc(catalogState[state.selectedProvider])}</small>` : ''}
+        ${models.map(model => `<button class="tab-btn ${model.id === selection ? 'is-active' : ''}" data-pick-model="${esc(model.id)}">${esc(model.name)}</button>`).join('')}
       </section>
-      ${codex ? `<section class="provider-picker-effort"><b>Reasoning</b>
-        ${['', 'low', 'medium', 'high', 'xhigh'].map(effort => `<button class="tab-btn ${effort === codexEffort ? 'is-active' : ''}" data-pick-effort="${effort}">${effort === 'xhigh' ? 'Extra high' : effort || 'Default'}</button>`).join('')}
+      ${reasoning.length ? `<section class="provider-picker-effort"><b>Reasoning</b>
+        ${['', ...reasoning].map(effort => `<button class="tab-btn ${effort === codexEffort ? 'is-active' : ''}" data-pick-effort="${esc(effort)}">${effort === 'xhigh' ? 'Extra high' : esc(effort || 'Default')}</button>`).join('')}
       </section>` : ''}
     </div>` : ''}
   </div>`;
@@ -449,7 +499,7 @@ function renderChatPane(): string {
           </div>
         ` : msgs.map((m) => m.role === 'user' ? `
           <div class="msg msg-user anim-slide">
-            <div class="msg-bubble">${esc(m.text)}</div>
+            <div class="msg-bubble">${esc(m.text)}${m.attachments?.length ? `<div class="message-attachments">${m.attachments.map(path => `<code>${esc(path)}</code>`).join('')}</div>` : ''}</div>
             <div class="faint" style="font-size:10.5px">${esc(m.time)}</div>
           </div>
         ` : `
@@ -459,17 +509,21 @@ function renderChatPane(): string {
               <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
               <span>${esc(m.time)}</span>
             </div>
+            ${m.activity?.length ? `<details class="turn-activity"><summary>Activity (${m.activity.length})</summary>${m.activity.map(item => `<div>${esc(item)}</div>`).join('')}</details>` : ''}
             <div class="msg-bubble markdown">${m.provider === 'codex' && /Current user request|Reading additional input from stdin/.test(m.text) && /approval request failed|tokens used/.test(m.text) ? `<details><summary>Older Codex CLI transcript</summary>${renderMarkdown(m.text)}</details>` : renderMarkdown(m.text)}</div>
           </div>
         `).join('')}
         ${activeTurn?.key === threadKey() && activeTurn.permission ? `<section class="ds-tile permission-card" aria-label="Agent request"><b>${activeTurn.permission.question ? 'Agent question' : 'Permission requested'}</b><p>${esc(activeTurn.permission.title || 'Antigravity requests permission')}</p><div class="row">${activeTurn.permission.options.map(option => `<button class="ds-btn" data-permission-option="${esc(option.optionId)}">${esc(option.name)}</button>`).join('')}<button class="ds-btn" data-permission-option="">Cancel</button></div></section>` : ''}
-        ${activeTurn?.key === threadKey() ? `<div class="msg msg-ai"><div class="msg-head">Running</div><div class="msg-bubble" id="turn-progress">${esc(activeTurn.text)}</div></div>` : ''}
+        ${activeTurn?.key === threadKey() ? `<div class="msg msg-ai"><div class="msg-head">${esc(activeTurn.activity?.at(-1) || 'Running')}</div><div class="msg-bubble" id="turn-progress">${esc(activeTurn.text)}</div></div>` : ''}
       </div>
 
       <div class="composer-wrap">
         <div class="composer-card">
           <div id="composer-suggestions" class="composer-suggestions" hidden></div><textarea class="composer-input" id="composer-input" placeholder="Ask anything. @ files, $ nodes, / commands">${esc(state.promptDraft)}</textarea>
+          <div class="attachment-chips">${currentAttachments().map(path => `<button class="ds-btn ds-btn-sm" data-remove-attachment="${esc(path)}" title="Remove attachment">${esc(path)} &times;</button>`).join('')}</div>
           <div class="composer-bar">
+            <div class="attachment-picker"><button class="icon-btn" id="attach-chat" aria-label="Add attachments" title="Add attachments" aria-expanded="${attachmentMenu}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M8 13.5l6.5-6.5a2 2 0 012.8 2.8l-8 8a4 4 0 01-5.6-5.6l8-8a5.5 5.5 0 017.8 7.8l-8.2 8.2"/></svg></button>
+            ${attachmentMenu ? '<div class="composer-attachment-menu"><button class="ctx-item" data-attach="files">Files...</button><button class="ctx-item" data-attach="folder">Folder...</button></div>' : ''}</div>
 
             ${renderProviderPicker()}
             <select class="composer-select" id="composer-role" title="Agent role preset">
@@ -487,14 +541,15 @@ function renderChatPane(): string {
 }
 
 let terminalModule: Promise<typeof import('./terminal')> | undefined;
-const terminalKey = (dir: string, id: number) => JSON.stringify([dir,id]);
-const terminals = new Map<string, { selected: number; next: number; sessions: { id: number }[] }>();
+const terminalKey = (dir: string, id: number) => JSON.stringify([dir, state.activeThreadId || 'default', id]);
+const terminals = new Map<string, { selected: number; next: number; sessions: { id: number; folder?: string; worktree?: string }[] }>();
 function terminalGroup() {
-  let group = terminals.get(state.activeDir);
+  const scope = threadKey();
+  let group = terminals.get(scope);
   if (!group) {
     const session = { id: 1 };
     group = { selected: session.id, next: 2, sessions: [session] };
-    terminals.set(state.activeDir, group);
+    terminals.set(scope, group);
   }
   return group;
 }
@@ -508,11 +563,20 @@ function renderTerminalInner(): string {
   return `
     <div class="terminal-wrap">
       <div class="terminal-tabs">${group.sessions.map(item => `<span class="terminal-tab ${item.id === group.selected ? 'is-active' : ''}"><button class="tab-btn" data-terminal="${item.id}">Terminal ${item.id}</button><button class="icon-btn terminal-close" data-close-terminal="${item.id}" aria-label="Close Terminal ${item.id}">${icons.close}</button></span>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
-      ${state.activeDir ? '<div id="native-terminal-host"></div>' : '<p class="muted terminal-empty">Open a codespace to start a shell.</p>'}
+      ${state.activeDir && group.selected ? '<div id="native-terminal-host"></div>' : '<p class="muted terminal-empty">' + (state.activeDir ? 'Use + to open a terminal.' : 'Open a codespace to start a shell.') + '</p>'}
     </div>
   `;
 }
 
+function openTerminalTab(folder = '.', worktree = '') {
+  if (!state.activeDir) return;
+  const group = terminalGroup();
+  const id = group.next++;
+  group.sessions.push({ id, folder, worktree });
+  group.selected = id;
+  if (state.mode === 'chat') state.sideTab = 'terminal';
+  render();
+}
 function renderChatSidePane(): string {
   const nodes = state.status?.nodes || [];
   const drift = state.status?.drift;
@@ -552,16 +616,18 @@ function renderChatSidePane(): string {
       </div>
     `;
   } else if (state.sideTab === 'checkpoints') {
+    const worktree = state.worktrees.find(tree => tree.branch === 'aide/' + (state.activeThreadId || 'default'));
     body = `
       <div class="pane-body">
         <div class="ds-tile">
           <div class="row"><b>Drift Status</b><span class="spacer"></span><span class="ds-badge ${drift?.has_git ? 'ds-badge-green' : 'ds-badge-neutral'}">${drift?.has_git ? esc(drift.git_sha || 'git') : 'hash-only'}</span></div>
           <div class="muted" style="font-size:12px">${changed} pending file change(s) · ${drift?.stale_nodes?.length || 0} stale node(s)</div>
         </div>
+        ${drift?.has_git ? `<section class="ds-tile"><div class="row"><b>Thread worktree</b><span class="spacer"></span>${worktree ? '<button class="ds-btn" id="open-worktree-terminal">Open terminal</button>' : '<button class="ds-btn" id="create-thread-worktree">Create worktree</button>'}</div>${worktree ? `<code>${esc(worktree.path)}</code>` : '<p class="muted">Create an isolated Git checkout for this thread.</p>'}</section>` : ''}
         ${state.commits.slice().reverse().slice(0, 20).map((c) => `
           <div class="ds-tile">
             <div class="row"><b class="mono" style="font-size:12px">${esc(c.id)}</b>${c.git_sha ? `<span class="ds-badge">${esc(c.git_sha)}</span>` : ''}<span class="spacer"></span><span class="faint" style="font-size:10px">${esc((c.created_at || '').slice(11, 16))}</span></div>
-            <div class="muted" style="font-size:12px">${esc(c.message)}</div>
+            <div class="muted" style="font-size:12px">${esc(c.message)}</div><details><summary>Changed files</summary><pre class="code-block">${esc([...(c.added || []).map(path => "+ " + path), ...(c.modified || []).map(path => "~ " + path), ...(c.deleted || []).map(path => "- " + path)].join("\n") || "No recorded changes")}</pre></details>
           </div>
         `).join('') || '<div class="muted" style="font-size:12px;padding:8px">No checkpoints yet.</div>'}
       </div>
@@ -587,7 +653,6 @@ function renderChatSidePane(): string {
           <button class="tab-btn ${state.sideTab === t ? 'is-active' : ''}" data-side-tab="${t}">${t === 'checkpoints' ? 'Git' : t[0].toUpperCase() + t.slice(1)}</button>
         `).join('')}
         <span class="spacer"></span>
-        ${state.sideTab === 'terminal' ? `<button class="icon-btn sm" id="btn-clear-term" title="Clear terminal">${icons.close}</button>` : ''}
       </div>
       ${body}
     </aside>
@@ -627,10 +692,6 @@ function renderCodeEditorStack(): string {
       <div class="splitter splitter-h" data-resize="editor"></div>
 
       <section class="frame frame-terminal-bottom">
-        <div class="frame-head-sm">
-          <span>Terminal</span>
-          <button class="icon-btn sm" id="btn-clear-term" title="Clear terminal">${icons.close}</button>
-        </div>
         ${renderTerminalInner()}
       </section>
     </div>
@@ -640,7 +701,7 @@ function renderCodeEditorStack(): string {
 function renderExplorer(): string {
   const tree = buildTree(state.files, state.fileQuery);
   return `
-    <aside class="frame frame-explorer">
+    <aside class="frame frame-explorer" data-ctx-root>
       <div class="frame-head-sm">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(state.status?.codespace.name || 'Explorer')}</span>
       </div>
@@ -697,12 +758,13 @@ function renderModal(): string {
   // Settings modal (Providers, Rules, Plugins preview, Updates)
   let sBody = '';
   if (state.settingsTab === 'providers') {
-    const selected = state.providers.find(provider => provider.id === inspectedProvider)
-      || state.providers.find(provider => provider.id === state.selectedProvider) || state.providers[0];
-    sBody = `<h3>Providers on this device</h3>
+    const providers = addingProviders ? state.providers.filter(item => !configuredProviders.has(item.id)) : readyProviders();
+    const selected = providers.find(provider => provider.id === inspectedProvider) || providers[0];
+    sBody = `<div class="row"><h3>${addingProviders ? 'Available providers' : 'Configured providers'}</h3><span class="spacer"></span><button class="ds-btn" id="add-provider">${addingProviders ? 'Back to configured' : '+ Add provider'}</button></div>
       <div class="provider-settings">
-        <nav aria-label="Provider list">${state.providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Detected' : 'Missing'}</small></button>`).join('')}</nav>
-        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in using the provider's own CLI.</p>` : 'Detecting local runtimes.'}</section>
+        <nav aria-label="Provider list">${providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Runtime detected' : 'Missing'}</small></button>`).join('')}</nav>
+        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in with the provider's CLI before enabling it.</p><div class="row">${selected.installed ? `<button class="ds-btn" data-toggle-provider="${esc(selected.id)}">${configuredProviders.has(selected.id) ? 'Disconnect' : 'Enable local runtime'}</button><button class="ds-btn" data-reload-models="${esc(selected.id)}">Check model catalog</button>` : '<p>Install the vendor CLI on PATH, then refresh.</p>'}${selected.id !== 'antigravity' && (!selected.installed || installedByAide.has(selected.id)) ? `<button class="ds-btn" data-install-provider="${esc(selected.id)}" ${providerPackageBusy ? 'disabled' : ''}>${providerPackageBusy === selected.id ? 'Working...' : selected.installed ? 'Update via npm' : 'Install via npm'}</button>` : ''}<button class="ds-btn" id="rescan-providers">Refresh runtimes</button></div>${['claude', 'gemini'].includes(selected.id) && selected.installed ? `<label class="theme-row">Model IDs <input class="ds-input" id="custom-provider-models" data-provider="${esc(selected.id)}" value="${esc((customModels[selected.id] || []).join(', '))}" placeholder="Comma-separated model IDs"></label>` : ''}
+        <p class="muted">${esc(catalogState[selected.id] || (catalogs[selected.id] ? catalogs[selected.id].models.length + ' models available' : ''))}</p>` : 'No providers configured. Use Add provider to set one up.'}</section>
       </div>
       <p class="muted">Antigravity uses the local agy ACP runtime. Sign in with agy login.</p>`;
   } else if (state.settingsTab === 'rules') {
@@ -771,17 +833,51 @@ function renderModal(): string {
   `;
 }
 
+async function changeThread(dir: string, id: string, action: string, title = '') {
+  try {
+    await call('UpdateThread', dir, id, action, title);
+    if ((action === 'trash' || action === 'archive') && state.activeDir === dir) {
+      const threads = state.threadsByDir[dir] || [];
+      let cursor = state.activeThreadId;
+      const seen = new Set<string>();
+      while (cursor && !seen.has(cursor)) {
+        if (cursor === id) { state.activeThreadId = ''; break; }
+        seen.add(cursor);
+        cursor = threads.find(thread => thread.id === cursor)?.parent_id || '';
+      }
+    }
+    threadDialog = undefined;
+    await refreshAll();
+  } catch (error) { toast(String(error), 'error'); render(); }
+}
+function renderThreadDialog() {
+  if (!threadDialog) return '';
+  const deleting = threadDialog.action === 'trash';
+  return `<div class="modal-backdrop"><form id="thread-action-form" class="modal-card ds-tile" role="dialog" aria-modal="true" aria-labelledby="thread-action-title"><b id="thread-action-title">${deleting ? 'Delete thread?' : 'Rename thread'}</b>${deleting ? `<p>Move <strong>${esc(threadDialog.title)}</strong> and its subthreads out of the active list? You can restore it from the archived and deleted view.</p>` : `<input class="ds-input" name="title" value="${esc(threadDialog.title)}" aria-label="Thread title" maxlength="100" required>`}<div class="row"><span class="spacer"></span><button type="button" class="ds-btn" id="cancel-thread-action">Cancel</button><button class="ds-btn ds-btn-primary" type="submit">${deleting ? 'Delete thread' : 'Save title'}</button></div></form></div>`;
+}
 function renderContextMenu(): string {
   const m = state.ctxMenu;
   if (!m) return '';
-  if (m.thread !== undefined) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="branch-thread">New subthread</button></div>`;
+  if (m.thread !== undefined) {
+    const thread = state.threadsByDir[m.dir || '']?.find(item => item.id === m.thread);
+    return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px">
+      ${thread?.deleted || thread?.archived ? '<button class="ctx-item" data-ctx-action="thread-restore">Restore</button>' : `<button class="ctx-item" data-ctx-action="branch-thread">New subthread</button>`}
+      ${thread && !thread.deleted && !thread.archived ? `<button class="ctx-item" data-ctx-action="thread-pin">${thread.pinned ? 'Unpin' : 'Pin'}</button>
+      <button class="ctx-item" data-ctx-action="thread-unread">Mark ${thread.unread ? 'read' : 'unread'}</button>
+      <button class="ctx-item" data-ctx-action="thread-rename">Rename...</button>
+      <button class="ctx-item" data-ctx-action="thread-retitle">Regenerate title on next reply</button>
+      <button class="ctx-item" data-ctx-action="thread-copy">Copy thread reference</button>
+      <button class="ctx-item" data-ctx-action="thread-${thread.archived ? 'restore' : 'archive'}">${thread.archived ? 'Restore' : 'Archive'}</button>
+      <button class="ctx-item danger" data-ctx-action="thread-trash">Delete...</button>` : ''}
+    </div>`;
+  }
   if (m.codespace) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="remove-codespace">Remove from AIDE</button></div>`;
   return `
     <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
-      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File</button><button class="ctx-item" data-ctx-action="newfolder">New Folder</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File</button><button class="ctx-item" data-ctx-action="newfolder">New Folder</button><button class="ctx-item" data-ctx-action="folder-terminal">Open in Terminal</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
       <button class="ctx-item" data-ctx-action="mention">Add @${esc(m.path.split('/').pop() || m.path)} to Chat</button>
       <button class="ctx-item" data-ctx-action="copypath">Copy Relative Path</button>
-      <button class="ctx-item" data-ctx-action="rename-entry">Rename</button><button class="ctx-item" data-ctx-action="delete-entry">Delete</button>
+      ${m.root ? '' : '<button class="ctx-item" data-ctx-action="rename-entry">Rename</button><button class="ctx-item" data-ctx-action="delete-entry">Delete</button>'}
 
     </div>
   `;
@@ -792,7 +888,7 @@ let profileName = "Local user";
 
 let editorModule: Promise<typeof import("./editor")> | undefined;
 type PermissionCard = { question: boolean; id: string; title: string; options: { optionId: string; name: string }[] };
-let activeTurn: { dir: string; thread: string; key: string; text: string; permission?: PermissionCard } | undefined;
+let activeTurn: { dir: string; thread: string; key: string; text: string; permission?: PermissionCard; activity?: string[] } | undefined;
 let dialogTrigger: HTMLElement | null = null;
 let tabsDir = "";
 function saveEditor() {
@@ -835,6 +931,7 @@ function render() {
     ${renderModal()}
     ${state.updating ? `<div class="modal-backdrop update-overlay"><section class="modal-card ds-tile" role="alertdialog" aria-modal="true" aria-label="AIDE update"><b>AIDE update</b><progress aria-label="Update progress"></progress><p role="status">${esc(state.updating)}</p></section></div>` : ''}
     ${renderContextMenu()}
+    ${renderThreadDialog()}
   `;
 
   const template = document.createElement('div');
@@ -873,11 +970,14 @@ function render() {
   const terminalHost = root.querySelector<HTMLElement>('#native-terminal-host');
   if (terminalHost && state.activeDir) {
     const dir = state.activeDir;
-    const id = terminalGroup().selected;
+    const group = terminalGroup();
+    const id = group.selected;
+    const session = group.sessions.find(item => item.id === id);
+    const key = terminalKey(dir, id);
     terminalModule ??= import('./terminal');
     void terminalModule.then(module => {
-      if (terminalHost.isConnected && state.activeDir === dir && terminalGroup().selected === id) {
-        module.mountTerminal(terminalHost, terminalKey(dir, id), dir, call);
+      if (terminalHost.isConnected && state.activeDir === dir && terminalKey(dir, terminalGroup().selected) === key) {
+        module.mountTerminal(terminalHost, key, dir, call, session?.folder, session?.worktree);
       }
     }).catch(error => toast(String(error), 'error'));
   }
@@ -889,6 +989,8 @@ function render() {
 
 async function sendPrompt() {
   const text = state.promptDraft.trim();
+  const attachments = currentAttachments();
+  if (!readyProviders().some(provider => provider.id === state.selectedProvider)) { toast("Set up a provider before sending", "error"); return; }
   if (!text || !state.activeDir || state.promptRunning) return;
   const key = threadKey();
   const thread = state.activeThreadId || 'default';
@@ -903,12 +1005,14 @@ async function sendPrompt() {
     if (reading) return;
     reading = true;
     try {
-      const [output, permission] = await Promise.all([
+      const [output, permission, activity] = await Promise.all([
         call<string>('ReadTurnProgress', turn.dir, turn.thread),
         call<PermissionCard | null>('ReadTurnPermission', turn.dir, turn.thread),
+        call<string[] | null>('ReadTurnActivity', turn.dir, turn.thread),
       ]);
       if (activeTurn !== turn) return;
-      if (permission?.id !== turn.permission?.id) {
+      if (permission?.id !== turn.permission?.id || activity?.length !== turn.activity?.length) {
+        turn.activity = activity ?? undefined;
         turn.permission = permission ?? undefined;
         if (output) turn.text = output;
         render();
@@ -924,7 +1028,8 @@ async function sendPrompt() {
     }
   }, 350);
   try {
-    const result = await call<{ messages: ChatMsg[]; warning?: string }>('RunThreadTurn', turn.dir, thread, state.selectedProvider, state.selectedRole, text, providerModels[state.selectedProvider] || '', state.selectedProvider === 'codex' ? codexEffort : '');
+    const result = await call<{ messages: ChatMsg[]; warning?: string }>('RunThreadTurn', turn.dir, thread, state.selectedProvider, state.selectedRole, text, providerModels[state.selectedProvider] || '', ['codex', 'antigravity'].includes(state.selectedProvider) ? codexEffort : '', attachments);
+    attachmentDrafts.delete(key);
     state.messages[key] = result.messages;
     state.statusText = result.warning || 'Turn complete';
     if (localStorage.getItem('aide.notify') === 'on') toast('Agent reply received');
@@ -942,6 +1047,15 @@ async function sendPrompt() {
 }
 
 function bindEvents(root: HTMLElement) {
+  root.querySelector('#cancel-thread-action')?.addEventListener('click', () => { threadDialog = undefined; render(); }, { signal: bindings?.signal });
+  root.querySelector<HTMLFormElement>('#thread-action-form')?.addEventListener('submit', event => {
+    event.preventDefault();
+    const pending = threadDialog;
+    const form = event.currentTarget as HTMLFormElement;
+    if (!pending) return;
+    form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled = true;
+    void changeThread(pending.dir, pending.id, pending.action, String(new FormData(form).get('title') || ''));
+  }, { signal: bindings?.signal });
   root.querySelector('#update-antigravity')?.addEventListener('click', async () => {
     if (updatingAntigravity) return;
     updatingAntigravity = true;
@@ -1261,13 +1375,57 @@ function bindEvents(root: HTMLElement) {
     if (e.key === 'Escape' && suggestions && !suggestions.hidden) { suggestions.hidden = true; return; }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendPrompt(); }
   }, { signal: bindings?.signal });
+  root.querySelector('#toggle-archived')?.addEventListener('click', () => { state.showArchived = !state.showArchived; render(); }, { signal: bindings?.signal });
+  root.querySelector('#setup-chat-provider')?.addEventListener('click', () => { state.modal = 'settings'; state.settingsTab = 'providers'; addingProviders = true; render(); }, { signal: bindings?.signal });
+  root.querySelector('#add-provider')?.addEventListener('click', () => { addingProviders = !addingProviders; render(); }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-install-provider]').forEach(button => button.addEventListener('click', async () => {
+    if (providerPackageBusy) return;
+    const provider = button.dataset.installProvider!;
+    providerPackageBusy = provider;
+    render();
+    try {
+      await call('InstallProviderPackage', provider);
+      installedByAide.add(provider);
+      localStorage.setItem('aide.installedProviders', JSON.stringify([...installedByAide]));
+      providerScan = undefined;
+      loadProviders();
+      toast('Runtime installed. Sign in before enabling it.');
+    } catch (error) { toast(String(error), 'error'); }
+    finally { providerPackageBusy = ''; render(); }
+  }, { signal: bindings?.signal }));
+  root.querySelector('#rescan-providers')?.addEventListener('click', () => { providerScan = undefined; loadProviders(); }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-toggle-provider]').forEach(button => button.addEventListener('click', () => {
+    const id = button.dataset.toggleProvider!;
+    if (configuredProviders.has(id)) configuredProviders.delete(id);
+    else { configuredProviders.add(id); state.selectedProvider = id; addingProviders = false; }
+    localStorage.setItem('aide.providers', JSON.stringify([...configuredProviders]));
+    if (!readyProviders().some(provider => provider.id === state.selectedProvider)) state.selectedProvider = readyProviders()[0]?.id || '';
+    render();
+  }, { signal: bindings?.signal }));
+  root.querySelector<HTMLInputElement>('#custom-provider-models')?.addEventListener('change', event => {
+    const field = event.currentTarget as HTMLInputElement;
+    customModels[field.dataset.provider!] = [...new Set(field.value.split(',').map(model => model.trim()).filter(model => /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,140}$/.test(model)))];
+    localStorage.setItem('aide.customModels', JSON.stringify(customModels));
+    render();
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-reload-models]').forEach(button => button.addEventListener('click', () => { loadCatalog(button.dataset.reloadModels!, true); render(); }, { signal: bindings?.signal }));
+  root.querySelector('#attach-chat')?.addEventListener('click', () => {
+    if (!state.activeDir) return;
+    attachmentMenu = !attachmentMenu; render();
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-attach]').forEach(button => button.addEventListener('click', () => void chooseAttachments(button.dataset.attach === 'folder'), { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-remove-attachment]').forEach(button => button.addEventListener('click', () => {
+    attachmentDrafts.set(threadKey(), currentAttachments().filter(path => path !== button.dataset.removeAttachment));
+    render();
+  }, { signal: bindings?.signal }));
   root.querySelector('#provider-picker-trigger')?.addEventListener('click', () => {
     pickerOpen = !pickerOpen;
+    if (pickerOpen) loadCatalog(state.selectedProvider);
     render();
   }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLButtonElement>('[data-pick-provider], [data-pick-model], [data-pick-effort]').forEach(button => button.addEventListener('click', () => {
-    if (button.dataset.pickProvider) state.selectedProvider = button.dataset.pickProvider;
-    if (button.dataset.pickModel !== undefined) providerModels[state.selectedProvider] = button.dataset.pickModel;
+    if (button.dataset.pickProvider) { state.selectedProvider = button.dataset.pickProvider; codexEffort = ''; loadCatalog(state.selectedProvider); }
+    if (button.dataset.pickModel !== undefined) { providerModels[state.selectedProvider] = button.dataset.pickModel; codexEffort = ''; }
     if (button.dataset.pickEffort !== undefined) codexEffort = button.dataset.pickEffort;
     render();
   }, { signal: bindings?.signal }));
@@ -1325,21 +1483,17 @@ function bindEvents(root: HTMLElement) {
     const key = terminalKey(state.activeDir, id);
     void terminalModule?.then(module => module.closeTerminal(key));
     group.sessions = group.sessions.filter(session => session.id !== id);
-    if (!group.sessions.length) group.sessions.push({ id: group.next++ });
-    if (!group.sessions.some(session => session.id === group.selected)) group.selected = group.sessions[0].id;
+    if (!group.sessions.length) { group.next = 1; group.selected = 0; }
+    if (!group.sessions.some(session => session.id === group.selected)) group.selected = group.sessions[0]?.id || 0;
     render();
   }, { signal: bindings?.signal }));
-  root.querySelector('#add-terminal')?.addEventListener('click', () => {
-    const group = terminalGroup();
-    const id = group.next++;
-    group.sessions.push({ id });
-    group.selected = id;
-    render();
-  }, { signal: bindings?.signal });
-  root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
-    const group = terminalGroup();
-    const key = terminalKey(state.activeDir, group.selected);
-    void terminalModule?.then(module => module.clearTerminal(key));
+  root.querySelector('#add-terminal')?.addEventListener('click', () => openTerminalTab(), { signal: bindings?.signal });
+  root.querySelector('#open-worktree-terminal')?.addEventListener('click', () => openTerminalTab('.', state.activeThreadId || 'default'), { signal: bindings?.signal });
+  root.querySelector('#create-thread-worktree')?.addEventListener('click', async event => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    try { await call('CreateWorktree', state.activeDir, state.activeThreadId || 'default', ''); await refreshAll(); }
+    catch (error) { toast(String(error), 'error'); button.disabled = false; }
   }, { signal: bindings?.signal });
 
   // File Explorer & Code Editor
@@ -1395,7 +1549,7 @@ function bindEvents(root: HTMLElement) {
   }, { signal: bindings?.signal });
 
   const openContext = (event: MouseEvent) => {
-    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs]');
+    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs], [data-ctx-root]');
     if (!target) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1403,9 +1557,10 @@ function bindEvents(root: HTMLElement) {
     const separator = locator?.lastIndexOf('::') ?? -1;
     state.ctxMenu = {
       x: Math.max(0, Math.min(event.clientX, window.innerWidth - 200)),
-      y: Math.max(0, Math.min(event.clientY, window.innerHeight - 165)),
+      y: Math.max(0, Math.min(event.clientY, window.innerHeight - ((locator && !locator.endsWith("::default")) ? 290 : 200))),
       path: target.dataset.ctxDir ?? target.dataset.ctxFile ?? target.dataset.selectCs ?? '',
-      isDir: target.dataset.ctxDir !== undefined,
+      isDir: target.dataset.ctxDir !== undefined || target.hasAttribute('data-ctx-root'),
+      root: target.hasAttribute('data-ctx-root'),
       codespace: target.dataset.selectCs !== undefined,
       thread: locator?.slice(separator + 2),
       dir: locator?.slice(0, separator),
@@ -1427,12 +1582,27 @@ function bindEvents(root: HTMLElement) {
         const target = state.ctxMenu;
         state.ctxMenu = null;
         if (!target) return;
+        if (act?.startsWith('thread-') && target.thread && target.dir) {
+          const action = act.slice(7);
+          const thread = state.threadsByDir[target.dir]?.find(item => item.id === target.thread);
+          if (thread) {
+            if (action === 'trash' || action === 'rename') {
+              threadDialog = { dir: target.dir, id: thread.id, title: thread.title, action };
+            } else if (action === 'copy') {
+              try { await navigator.clipboard.writeText(target.dir + ' :: ' + thread.id); toast('Thread reference copied'); }
+              catch (error) { toast(String(error), 'error'); }
+            } else {
+              await changeThread(target.dir, thread.id, action);
+            }
+          }
+        }
         if (act === 'branch-thread' && target.dir) await createThread(target.dir, target.thread || '');
         if (act === 'open') await openFile(target.path);
+        if (act === 'folder-terminal') openTerminalTab(target.path || '.');
         if (act === 'mention') {
-          state.promptDraft = `${state.promptDraft ? state.promptDraft + ' ' : ''}@${target.path} `;
+          attachmentDrafts.set(threadKey(), [...new Set([...currentAttachments(), target.path || '.'])]);
         }
-        if (act === 'copypath') await navigator.clipboard?.writeText(target.path);
+        if (act === 'copypath') await navigator.clipboard?.writeText(target.path || '.');
         if (act === 'remove-codespace') {
           const entry = state.codespaces.find(item => item.path === target.path);
           if (entry) {
@@ -1479,7 +1649,7 @@ function bindEvents(root: HTMLElement) {
         if (act === 'newfolder') {
           const name = window.prompt('New folder name')?.trim();
           if (name) {
-            try { await call('CreateWorkspaceFolder', state.activeDir, target.path + '/' + name); await refreshAll(); }
+            try { await call('CreateWorkspaceFolder', state.activeDir, (target.path ? target.path + '/' : '') + name); await refreshAll(); }
             catch (error) { toast(String(error), 'error'); }
           }
         }
@@ -1487,7 +1657,7 @@ function bindEvents(root: HTMLElement) {
           const name = window.prompt(`New file inside ${target.path}/`);
           if (name) {
             try {
-              await call('CreateEmptyFile', state.activeDir, `${target.path}/${name}`);
+              await call('CreateEmptyFile', state.activeDir, (target.path ? target.path + '/' : '') + name);
               await refreshAll();
             } catch (error) { toast(String(error), 'error'); }
           }
@@ -1519,7 +1689,9 @@ async function openFolder() {
 }
 
 installOverlayKeys(() => {
-  if (pickerOpen) pickerOpen = false;
+  if (threadDialog) threadDialog = undefined;
+  else if (attachmentMenu) attachmentMenu = false;
+  else if (pickerOpen) pickerOpen = false;
   else if (state.ctxMenu) state.ctxMenu = null;
   else if (state.modal) state.modal = null;
   else return false;

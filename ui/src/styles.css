@@ -1174,3 +1174,18 @@ button { cursor: pointer; user-select: none; }
 .provider-picker-models { flex:1; min-width:120px; }
 .provider-picker-effort { flex:0 0 110px; border-left:1px solid var(--theme-border); }
 .provider-popover .tab-btn { text-align:left; }
+.attachment-picker { position:relative; }
+.composer-attachment-menu { position:absolute; bottom:calc(100% + 6px); left:0; min-width:138px; z-index:24; padding:4px; border-radius:9px; border:1px solid var(--theme-border); background:var(--theme-bg-surface); }
+.attachment-chips,.message-attachments { display:flex; flex-wrap:wrap; gap:5px; }
+.attachment-chips:empty { display:none; }
+.provider-popover { width:min(520px,calc(100vw - 24px)); max-height:min(320px,50vh); overflow:hidden; }
+.provider-picker-rail { flex-basis:108px; overflow:auto; }
+.provider-picker-models,.provider-picker-effort { min-height:0; overflow:auto; }
+.provider-picker-rail .tab-btn { white-space:normal; line-height:1.35; min-height:32px; }
+.provider-popover .tab-btn { flex:none; }
+.ctx-menu { max-height:calc(100vh - 12px); overflow:auto; }
+.danger { color:var(--theme-red); }
+@media (prefers-reduced-motion:no-preference) {
+  .provider-popover,.composer-attachment-menu { animation:dsSlideUp 160ms cubic-bezier(.2,.78,.25,1); }
+  .thread-row,.terminal-tab,.ctx-item { transition:background-color 150ms cubic-bezier(.2,.78,.25,1),border-color 150ms cubic-bezier(.2,.78,.25,1); }
+}

@@ -51,3 +51,34 @@ func TestACPRelaysPermissionAndQuestionAnswers(t *testing.T) {
 		t.Fatalf("unexpected responses: %v", responses)
 	}
 }
+func TestACPResumesWithoutReplayingHistoryIntoChat(t *testing.T) {
+	wire := strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old replay"}}}}`,
+		`{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","category":"model"}]}}`,
+		`{"jsonrpc":"2.0","id":3,"result":{}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"new reply"}}}}`,
+		`{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}`,
+	}, "\n"))
+	var sent, reply strings.Builder
+	var resumed string
+	err := runACP(context.Background(), wire, &sent, t.TempDir(), "full-history prompt", func(s string) {
+		reply.WriteString(s)
+	}, func(PermissionRequest) string { return "" }, ACPSelection{
+		ResumeID: "previous", ResumePrompt: "new request", Model: "new-model", OnSession: func(id string) { resumed = id },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.String() != "new reply" || resumed != "previous" {
+		t.Fatalf("got reply %q, session %q", reply.String(), resumed)
+	}
+	for _, method := range []string{"session/load", "session/set_config_option", "session/prompt", "new request"} {
+		if !strings.Contains(sent.String(), method) {
+			t.Errorf("request missing %s", method)
+		}
+	}
+	if strings.Contains(sent.String(), "full-history prompt") {
+		t.Fatal("resumed turn resent old history")
+	}
+}
