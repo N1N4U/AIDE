@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -286,24 +287,42 @@ func (s *Service) ListFiles(root string) ([]string, error) {
 	return out, err
 }
 
-func safeResolve(root, relPath string) (string, error) {
-	absRoot, err := filepath.Abs(root)
+func registeredRoot(dir string) (*os.Root, error) {
+	meta, err := codespace.ReadMeta(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	target := filepath.Clean(filepath.Join(absRoot, relPath))
-	if target != absRoot && !strings.HasPrefix(strings.ToLower(target), strings.ToLower(absRoot+string(filepath.Separator))) {
-		return "", errors.New("path escapes codespace root")
+	registry, err := codespace.OpenRegistry("")
+	if err != nil {
+		return nil, err
 	}
-	return target, nil
+	defer registry.Close()
+	entry, err := registry.GetByID(meta.ID)
+	if err != nil {
+		return nil, err
+	}
+	requested, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if requested != filepath.Clean(entry.Path) {
+		return nil, errors.New("codespace path is not registered; relocate it first")
+	}
+	return os.OpenRoot(entry.Path)
 }
 
-func (s *Service) ReadFile(root, relPath string) (string, error) {
-	target, err := safeResolve(root, relPath)
+func (s *Service) ReadFile(dir, relPath string) (string, error) {
+	root, err := registeredRoot(dir)
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(target)
+	defer root.Close()
+	file, err := root.Open(relPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 512*1024+1))
 	if err != nil {
 		return "", err
 	}
@@ -313,15 +332,16 @@ func (s *Service) ReadFile(root, relPath string) (string, error) {
 	return string(data), nil
 }
 
-func (s *Service) WriteFile(root, relPath, content string) error {
-	target, err := safeResolve(root, relPath)
+func (s *Service) WriteFile(dir, relPath, content string) error {
+	root, err := registeredRoot(dir)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(relPath), 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(target, []byte(content), 0o644)
+	return root.WriteFile(relPath, []byte(content), 0644)
 }
 
 // ShellResult captures the outcome of a terminal command executed inside a codespace.
@@ -380,19 +400,20 @@ func (s *Service) RunShellCommand(dir, command string) (ShellResult, error) {
 }
 
 // CreateEmptyFile creates a new file inside the codespace root if it does not exist.
-func (s *Service) CreateEmptyFile(root, relPath string) error {
-	target, err := safeResolve(root, relPath)
+func (s *Service) CreateEmptyFile(dir, relPath string) error {
+	root, err := registeredRoot(dir)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(relPath), 0755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	file, err := root.OpenFile(relPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	return file.Close()
 }
 
 // LoadSettings reads global %AppData%\AIDE\settings.json.
@@ -404,4 +425,3 @@ func (s *Service) LoadSettings() (settings.Settings, error) {
 func (s *Service) SaveSettings(cfg settings.Settings) (settings.Settings, error) {
 	return settings.Save(cfg)
 }
-

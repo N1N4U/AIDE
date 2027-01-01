@@ -154,9 +154,12 @@ var
   ExePath: String;
   AssetName: String;
   DownloadURL: String;
+  ScriptExePath: String;
 begin
   AppDir := ExpandConstant('{app}');
   ExePath := AppDir + '\{#AppExeName}';
+  ScriptExePath := ExePath;
+  StringChangeEx(ScriptExePath, '''', '''''', True);
   AssetName := GetTargetAsset();
   DownloadURL := '{#BaseDownloadURL}/' + AssetName;
   ScriptPath := ExpandConstant('{tmp}\aide-download.ps1');
@@ -165,16 +168,19 @@ begin
   try
     Script.Add('$ErrorActionPreference = ''Stop''');
     Script.Add('[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12');
-    Script.Add('New-Item -ItemType Directory -Force -Path ''' + AppDir + ''' | Out-Null');
-    Script.Add('$exe = ''' + ExePath + '''');
-    Script.Add('Invoke-WebRequest -Uri ''' + DownloadURL + ''' -OutFile $exe -UseBasicParsing');
+    Script.Add('$exe = ''' + ScriptExePath + '''');
+    Script.Add('$staged = $exe + ''.download''');
+    Script.Add('try {');
+    Script.Add('Invoke-WebRequest -Uri ''' + DownloadURL + ''' -OutFile $staged -UseBasicParsing');
     Script.Add('$resp = Invoke-WebRequest -Uri ''{#SumsURL}'' -UseBasicParsing');
     Script.Add('if ($resp.Content -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($resp.Content) } else { $sums = [string]$resp.Content }');
     Script.Add('$line = ($sums -split "\r?\n" | Where-Object { $_ -match ''' + AssetName + ''' } | Select-Object -First 1)');
     Script.Add('if (-not $line) { throw ''Checksum entry not found for ' + AssetName + ''' }');
     Script.Add('$expected = ($line.Trim() -split ''\s+'')[0].ToLower()');
-    Script.Add('$actual = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()');
-    Script.Add('if ($actual -ne $expected) { Remove-Item $exe -Force -ErrorAction SilentlyContinue; throw "SHA-256 mismatch: expected $expected, got $actual" }');
+    Script.Add('$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $staged).Hash.ToLower()');
+    Script.Add('if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }');
+    Script.Add('if ([IO.File]::Exists($exe)) { [IO.File]::Replace($staged, $exe, $null) } else { [IO.File]::Move($staged, $exe) }');
+    Script.Add('} finally { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }');
     Script.SaveToFile(ScriptPath);
   finally
     Script.Free;

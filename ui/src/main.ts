@@ -1,3 +1,8 @@
+import morphdom from 'morphdom';
+import { enhanceSelects, toast, installOverlayKeys } from './shared/ui';
+import { appearanceMarkup, applyTheme, bindAppearance } from './shared/theme';
+const desktopRuntime = '/wails/runtime.js';
+void import(/* @vite-ignore */ desktopRuntime).catch(() => {});
 // AIDE — 1:1 Hex Panel UI with Chat & Code modes
 
 type RPCResult<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -92,7 +97,7 @@ const state = {
   version: '0.2.0',
   statusText: 'Ready',
   modal: null as null | 'codespace' | 'thread' | 'settings',
-  settingsTab: 'providers' as 'providers' | 'rules' | 'plugins' | 'updates',
+  settingsTab: 'appearance' as 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updateInfo: null as UpdateResult | null,
   ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean }
 };
@@ -164,7 +169,7 @@ function renderTreeNodes(nodes: TreeNode[], depth = 0): string {
     const active = n.path === state.activeFile;
     return `
       <div class="tree-row ${active ? 'is-active' : ''}" data-open-file="${esc(n.path)}" data-ctx-file="${esc(n.path)}" style="padding-left:${pad + 14}px">
-        <span class="${active ? '' : 'muted'}" style="display:flex">${icons.file}</span>
+        <span class="file-icon" data-extension="${esc(n.name.split('.').pop()?.toLowerCase() || '')}">${icons.file}</span>
         <span class="tree-label">${esc(n.name)}</span>
       </div>
     `;
@@ -229,8 +234,8 @@ async function refreshAll() {
       state.files = (await call<string[]>('ListFiles', state.activeDir)) || [];
       state.rulesRaw = await call<string>('ReadCodespaceRulesRaw', state.activeDir);
       state.roles = (await call<RoleConfig[]>('LoadRoles', state.activeDir)) || [];
-      const ts = state.threadsByDir[state.activeDir] || [];
-      if (!state.activeThreadId && ts.length > 0) state.activeThreadId = ts[0].id;
+      const key = threadKey();
+      state.messages[key] = await call<ChatMsg[]>('LoadThreadMessages', state.activeDir, state.activeThreadId || 'default') || [];
     }
   } catch (e) {
     state.statusText = String(e);
@@ -240,6 +245,7 @@ async function refreshAll() {
 
 async function openFile(relPath: string) {
   if (!state.activeDir) return;
+  const dir = state.activeDir;
   const existing = state.openTabs.find((t) => t.path === relPath);
   if (existing) {
     state.activeFile = relPath;
@@ -249,7 +255,8 @@ async function openFile(relPath: string) {
     return;
   }
   try {
-    const content = await call<string>('ReadFile', state.activeDir, relPath);
+    const content = await call<string>('ReadFile', dir, relPath);
+    if (state.activeDir !== dir) return;
     state.openTabs.push({ path: relPath, content, original: content });
     state.activeFile = relPath;
     state.mode = 'code';
@@ -345,11 +352,10 @@ function renderSidebar(): string {
 
       <div class="sidebar-footer" style="${c ? 'justify-content:center' : ''}">
         <button class="user-btn" id="btn-open-settings" title="Settings & Plugins">
-          <div class="user-avatar">AD</div>
+          <div class="user-avatar">${esc(profileName.slice(0, 2).toUpperCase())}</div>
           ${c ? '' : `
             <div class="user-meta">
-              <span class="user-name">AIDE Workspace</span>
-              <span class="user-role">v${esc(state.version)}</span>
+              <span class="user-name">${esc(profileName)}</span>
             </div>
           `}
         </button>
@@ -376,10 +382,7 @@ function renderChatPane(): string {
           <span class="crumb-current">${esc(threadLabel)}</span>
         </div>
         <div class="row">
-          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
-            <button class="mode-btn ${state.mode === 'chat' ? 'is-active' : ''}" data-mode="chat">Chat</button>
-            <button class="mode-btn ${state.mode === 'code' ? 'is-active' : ''}" data-mode="code">Code</button>
-          </div>
+
           ${state.activeDir ? `<button class="ds-btn ds-btn-sm" id="btn-checkpoint" title="Record deterministic Context Git checkpoint">Checkpoint (${changed})</button>` : ''}
         </div>
       </header>
@@ -419,7 +422,7 @@ function renderChatPane(): string {
             <div class="msg-bubble">${esc(m.text)}</div>
           </div>
         `).join('')}
-        ${state.promptRunning ? `<div class="msg msg-ai"><div class="msg-head pulsing"><span class="active-dot"></span><span>Running ${esc(state.selectedProvider)} (${esc(state.selectedRole)})…</span></div></div>` : ''}
+        ${activeTurn?.key === threadKey() ? `<div class="msg msg-ai"><div class="msg-head">Running</div><div class="msg-bubble" id="turn-progress">${esc(activeTurn.text)}</div></div>` : ''}
       </div>
 
       <div class="composer-wrap">
@@ -435,7 +438,7 @@ function renderChatPane(): string {
             <button class="ds-btn ds-btn-sm" id="btn-handoff" title="Generate structured handoff.md">Handoff</button>
             <span class="spacer"></span>
             <span class="faint" style="font-size:10.5px">Ctrl+Enter</span>
-            <button class="send-btn" id="btn-send-prompt" title="Send prompt">${icons.send}</button>
+            ${activeTurn?.key === threadKey() ? `<button class="ds-btn" id="btn-stop-turn">Stop</button>` : `<button class="send-btn" id="btn-send-prompt" title="Send prompt">${icons.send}</button>`}
           </div>
         </div>
       </div>
@@ -539,8 +542,6 @@ function renderChatSidePane(): string {
 
 function renderCodeEditorStack(): string {
   const active = state.openTabs.find((t) => t.path === state.activeFile);
-  const lineCount = active ? Math.max(1, active.content.split('\n').length) : 1;
-  const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
 
   return `
     <div class="frame-editor-stack">
@@ -561,8 +562,7 @@ function renderCodeEditorStack(): string {
         </div>
         ${active ? `
           <div class="editor-surface">
-            <div class="editor-lines">${lineNums}</div>
-            <textarea class="editor-textarea" id="code-editor" spellcheck="false">${esc(active.content)}</textarea>
+            <div id="code-editor"></div>
           </div>
         ` : `
           <div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--ds-text-faint);background:var(--theme-bg-base)">
@@ -699,16 +699,17 @@ function renderModal(): string {
     `;
   }
 
+  if (state.settingsTab === "appearance") sBody = appearanceMarkup();
   return `
     <div class="modal-backdrop" id="modal-backdrop">
-      <div class="modal-card">
+      <div class="modal-card settings-card">
         <div class="frame-header"><span class="crumb-current">Settings</span><button class="icon-btn" id="btn-close-modal">${icons.close}</button></div>
-        <div class="tab-strip">
-          ${(['providers', 'rules', 'plugins', 'updates'] as const).map((t) => `
+        <div class="settings-grid"><nav class="settings-nav" aria-label="Settings sections">
+          ${(['appearance', 'providers', 'rules', 'plugins', 'updates'] as const).map((t) => `
             <button class="tab-btn ${state.settingsTab === t ? 'is-active' : ''}" data-settings-tab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>
           `).join('')}
-        </div>
-        <div class="pane-body">${sBody}</div>
+        </nav>
+        <div class="pane-body">${sBody}</div></div>
       </div>
     </div>
   `;
@@ -727,15 +728,33 @@ function renderContextMenu(): string {
   `;
 }
 
+let bindings: AbortController | undefined;
+let profileName = "Local user";
+
+let editorModule: Promise<typeof import("./editor")> | undefined;
+let activeTurn: { dir: string; thread: string; key: string; text: string } | undefined;
+let dialogTrigger: HTMLElement | null = null;
+let tabsDir = "";
 function render() {
+  if (tabsDir !== state.activeDir) {
+    tabsDir = state.activeDir;
+    state.openTabs = [];
+    state.activeFile = "";
+  }
   const root = document.getElementById('app')!;
+  const previousModal = root.querySelector('.modal-card');
+  if (state.modal && !previousModal) dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const prevScroll = document.getElementById('chat-scroll')?.scrollTop;
   const prevTermScroll = document.getElementById('terminal-out')?.scrollTop;
 
   const l = state.layout;
   const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
 
-  root.innerHTML = `
+  const markup = `
+    <header class="titlebar"><div class="titlebar-space"><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.status?.codespace.name || "Open Folder")}</button><div class="titlebar-actions">          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+            <button class="mode-btn ${state.mode === 'chat' ? 'is-active' : ''}" data-mode="chat">Chat</button>
+            <button class="mode-btn ${state.mode === 'code' ? 'is-active' : ''}" data-mode="code">Code</button>
+          </div><button data-window="minimize" aria-label="Minimize">?</button><button data-window="maximize" aria-label="Toggle maximize">?</button><button data-window="close" aria-label="Close">?</button></div></header>
     <div class="app-root mode-${state.mode}" id="app-root" style="${styleVars}">
       ${renderSidebar()}
       ${state.sidebarCollapsed ? `<div style="width:8px;flex-shrink:0"></div>` : `<div class="splitter splitter-v" data-resize="sidebar"></div>`}
@@ -748,6 +767,35 @@ function render() {
     ${renderContextMenu()}
   `;
 
+  const template = document.createElement('div');
+  template.innerHTML = markup;
+  enhanceSelects(template);
+  bindings?.abort();
+  bindings = new AbortController();
+  morphdom(root, template, {
+    childrenOnly: true,
+    onBeforeElChildrenUpdated: element => element.id !== 'code-editor',
+  });
+  const editorHost = root.querySelector<HTMLElement>('#code-editor');
+  if (editorHost || editorModule) {
+    editorModule ??= import('./editor');
+    void editorModule.then(editor => {
+      if (editorHost !== root.querySelector('#code-editor')) return;
+      editor.mountEditor(editorHost, state.activeDir + '::' + state.activeFile,
+        state.openTabs.find(tab => tab.path === state.activeFile));
+    }).catch(error => toast(String(error), 'error'));
+  }
+  const modal = root.querySelector<HTMLElement>('.modal-card');
+  if (modal) {
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', modal.querySelector('.crumb-current')?.textContent || 'AIDE');
+    if (!previousModal) modal.querySelector<HTMLElement>('button, input')?.focus();
+  } else if (previousModal) {
+    dialogTrigger?.focus();
+    dialogTrigger = null;
+  }
+
   if (prevScroll !== undefined) {
     const el = document.getElementById('chat-scroll');
     if (el) el.scrollTop = prevScroll;
@@ -756,23 +804,47 @@ function render() {
   if (term) term.scrollTop = prevTermScroll ?? term.scrollHeight;
 
   bindEvents(root);
+  bindAppearance(root, bindings.signal);
 }
 
 async function sendPrompt() {
   const text = state.promptDraft.trim();
   if (!text || !state.activeDir || state.promptRunning) return;
+  const key = threadKey();
+  const thread = state.activeThreadId || 'default';
   state.promptDraft = '';
   pushMsg({ id: String(Date.now()), role: 'user', text, time: nowTime() });
   state.promptRunning = true;
+  const turn = { dir: state.activeDir, thread, key, text: '' };
+  activeTurn = turn;
   render();
+  let reading = false;
+  const progress = window.setInterval(async () => {
+    if (reading) return;
+    reading = true;
+    try {
+      const output = await call<string>('ReadTurnProgress', turn.dir, turn.thread);
+      if (activeTurn !== turn || !output || output === turn.text) return;
+      turn.text = output;
+      const view = document.getElementById('turn-progress');
+      if (view && threadKey() === turn.key) view.textContent = output;
+    } catch {
+      // The final turn response reports provider failures.
+    } finally {
+      reading = false;
+    }
+  }, 350);
   try {
-    const out = await call<string>('RunProviderPrompt', state.activeDir, state.selectedProvider, state.selectedRole, text);
-    pushMsg({ id: String(Date.now() + 1), role: 'assistant', text: out || '(empty response)', provider: state.selectedProvider, agentRole: state.selectedRole, time: nowTime() });
-    state.statusText = `Completed ${state.selectedProvider} (${state.selectedRole}) + auto-checkpoint`;
-  } catch (e) {
-    pushMsg({ id: String(Date.now() + 1), role: 'assistant', text: `Error: ${e}`, provider: state.selectedProvider, agentRole: state.selectedRole, time: nowTime() });
-    state.statusText = String(e);
+    const result = await call<{ messages: ChatMsg[]; warning?: string }>('RunThreadTurn', turn.dir, thread, state.selectedProvider, state.selectedRole, text);
+    state.messages[key] = result.messages;
+    state.statusText = result.warning || 'Turn complete';
+    if (result.warning) toast(result.warning, 'error');
+  } catch (error) {
+    state.statusText = String(error);
+    toast(String(error), 'error');
   }
+  window.clearInterval(progress);
+  activeTurn = undefined;
   state.promptRunning = false;
   await refreshAll();
   const cs = document.getElementById('chat-scroll');
@@ -782,42 +854,42 @@ async function sendPrompt() {
 function bindEvents(root: HTMLElement) {
   root.querySelector('#btn-brand')?.addEventListener('click', () => {
     if (state.sidebarCollapsed) { state.sidebarCollapsed = false; void persistSettings(); render(); }
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-collapse-sidebar')?.addEventListener('click', () => {
     state.sidebarCollapsed = true;
     void persistSettings();
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#sidebar-search')?.addEventListener('input', (e) => {
     state.sidebarQuery = (e.target as HTMLInputElement).value;
     render();
     (document.getElementById('sidebar-search') as HTMLInputElement | null)?.focus();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#file-search')?.addEventListener('input', (e) => {
     state.fileQuery = (e.target as HTMLInputElement).value;
     render();
     (document.getElementById('file-search') as HTMLInputElement | null)?.focus();
-  });
+  }, { signal: bindings?.signal });
 
   root.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) =>
     el.addEventListener('click', () => {
       state.mode = el.dataset.mode as 'chat' | 'code';
       void persistSettings();
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-side-tab]').forEach((el) =>
     el.addEventListener('click', () => {
       state.sideTab = el.dataset.sideTab as typeof state.sideTab;
       void persistSettings();
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelector('#btn-reset-layout')?.addEventListener('click', () => {
     state.layout = { ...DEFAULT_LAYOUT };
     void persistSettings();
     render();
-  });
+  }, { signal: bindings?.signal });
 
   // Draggable splitters — live 60fps CSS var updates + persist to settings.json on release
   root.querySelectorAll<HTMLElement>('[data-resize]').forEach((handle) => {
@@ -865,12 +937,12 @@ function bindEvents(root: HTMLElement) {
         handle.removeEventListener('pointerup', onUp);
         void persistSettings();
       };
-      handle.addEventListener('pointermove', onMove);
-      handle.addEventListener('pointerup', onUp);
-    });
+      handle.addEventListener('pointermove', onMove, { signal: bindings?.signal });
+      handle.addEventListener('pointerup', onUp, { signal: bindings?.signal });
+    }, { signal: bindings?.signal });
   });
   root.querySelectorAll<HTMLElement>('[data-settings-tab]').forEach((el) =>
-    el.addEventListener('click', () => { state.settingsTab = el.dataset.settingsTab as typeof state.settingsTab; render(); })
+    el.addEventListener('click', () => { state.settingsTab = el.dataset.settingsTab as typeof state.settingsTab; render(); }, { signal: bindings?.signal })
   );
 
   root.querySelectorAll<HTMLElement>('[data-toggle-cs]').forEach((el) =>
@@ -880,7 +952,7 @@ function bindEvents(root: HTMLElement) {
       if (state.expandedDirs.has(d)) state.expandedDirs.delete(d);
       else state.expandedDirs.add(d);
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-select-cs]').forEach((el) =>
     el.addEventListener('click', async () => {
@@ -889,7 +961,7 @@ function bindEvents(root: HTMLElement) {
       state.expandedDirs.add(d);
       state.activeThreadId = '';
       await refreshAll();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-select-thread]').forEach((el) =>
     el.addEventListener('click', async () => {
@@ -897,7 +969,7 @@ function bindEvents(root: HTMLElement) {
       state.activeDir = dir;
       state.activeThreadId = tid === 'default' ? '' : tid;
       await refreshAll();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-new-thread]').forEach((el) =>
     el.addEventListener('click', (ev) => {
@@ -905,19 +977,34 @@ function bindEvents(root: HTMLElement) {
       state.activeDir = el.dataset.newThread || state.activeDir;
       state.modal = 'thread';
       render();
-    })
+    }, { signal: bindings?.signal })
   );
 
-  root.querySelector('#btn-open-cs-modal')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
-  root.querySelector('#btn-empty-add-cs')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
-  root.querySelector('#btn-welcome-add-cs')?.addEventListener('click', () => { state.modal = 'codespace'; render(); });
-  root.querySelector('#btn-open-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); });
-  root.querySelector('#btn-open-settings-gear')?.addEventListener('click', () => { state.modal = 'settings'; render(); });
-  root.querySelector('#btn-close-modal')?.addEventListener('click', () => { state.modal = null; render(); });
-  root.querySelector('#btn-close-modal-2')?.addEventListener('click', () => { state.modal = null; render(); });
+  for (const id of ['titlebar-open', 'menu-open', 'btn-open-cs-modal', 'btn-empty-add-cs', 'btn-welcome-add-cs']) {
+    root.querySelector('#' + id)?.addEventListener('click', () => void openFolder(), { signal: bindings?.signal });
+  }
+  root.querySelectorAll<HTMLButtonElement>('[data-window]').forEach(button => {
+    button.addEventListener('click', () => void fetch('/desktop/' + button.dataset.window, { method: 'POST' }), { signal: bindings?.signal });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-select-option]').forEach(button => {
+    button.addEventListener('click', () => {
+      const details = button.closest('details')!;
+      const select = details.querySelector('select')!;
+      select.value = button.dataset.selectOption!;
+      details.querySelector('summary')!.textContent = button.textContent;
+      details.open = false;
+      details.querySelector('summary')!.focus();
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, { signal: bindings?.signal });
+  });
+  root.querySelector('#menu-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
+  root.querySelector('#btn-open-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
+  root.querySelector('#btn-open-settings-gear')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
+  root.querySelector('#btn-close-modal')?.addEventListener('click', () => { state.modal = null; render(); }, { signal: bindings?.signal });
+  root.querySelector('#btn-close-modal-2')?.addEventListener('click', () => { state.modal = null; render(); }, { signal: bindings?.signal });
   root.querySelector('#modal-backdrop')?.addEventListener('click', (e) => {
     if (e.target === e.currentTarget) { state.modal = null; render(); }
-  });
+  }, { signal: bindings?.signal });
 
   root.querySelector('#btn-modal-init-cs')?.addEventListener('click', async () => {
     const dir = (document.getElementById('modal-cs-path') as HTMLInputElement).value.trim();
@@ -927,7 +1014,7 @@ function bindEvents(root: HTMLElement) {
     state.activeDir = dir;
     state.modal = null;
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-modal-relocate')?.addEventListener('click', async () => {
     const dir = (document.getElementById('modal-cs-path') as HTMLInputElement).value.trim();
     if (!dir) return;
@@ -935,7 +1022,7 @@ function bindEvents(root: HTMLElement) {
     state.activeDir = dir;
     state.modal = null;
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-modal-create-thread')?.addEventListener('click', async () => {
     const id = (document.getElementById('modal-thread-id') as HTMLInputElement).value.trim();
     const title = (document.getElementById('modal-thread-title') as HTMLInputElement).value.trim();
@@ -944,24 +1031,24 @@ function bindEvents(root: HTMLElement) {
     state.activeThreadId = id;
     state.modal = null;
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
 
   root.querySelector('#btn-checkpoint')?.addEventListener('click', async () => {
     if (!state.activeDir) return;
     const cp = await call<CommitRecord>('Checkpoint', state.activeDir, 'manual checkpoint', []);
     state.statusText = `Recorded ${cp.id}`;
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-welcome-snapshot')?.addEventListener('click', async () => {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
     state.sideTab = 'graph';
     state.mode = 'chat';
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-build-snapshot')?.addEventListener('click', async () => {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-save-node')?.addEventListener('click', async () => {
     const id = (document.getElementById('node-id') as HTMLInputElement).value.trim();
     const files = (document.getElementById('node-files') as HTMLInputElement).value.split(',').map((s) => s.trim()).filter(Boolean);
@@ -969,12 +1056,12 @@ function bindEvents(root: HTMLElement) {
     if (!id || !state.activeDir) return;
     await call('SaveNode', state.activeDir, id, files, [], body);
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-save-rules')?.addEventListener('click', async () => {
     const content = (document.getElementById('rules-editor') as HTMLTextAreaElement).value;
     await call('SaveCodespaceRulesRaw', state.activeDir, content);
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-check-update')?.addEventListener('click', async () => {
     try {
       state.updateInfo = await call<UpdateResult>('CheckUpdate', 'dev');
@@ -983,7 +1070,7 @@ function bindEvents(root: HTMLElement) {
       state.statusText = `Update check failed: ${e}`;
     }
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-apply-update')?.addEventListener('click', async () => {
     state.statusText = 'Downloading & verifying update… AIDE will restart automatically.';
     render();
@@ -993,40 +1080,43 @@ function bindEvents(root: HTMLElement) {
       state.statusText = `Update failed: ${e}`;
       render();
     }
-  });
+  }, { signal: bindings?.signal });
 
   // Composer
   const composer = document.getElementById('composer-input') as HTMLTextAreaElement | null;
-  composer?.addEventListener('input', () => { state.promptDraft = composer.value; });
+  composer?.addEventListener('input', () => { state.promptDraft = composer.value; }, { signal: bindings?.signal });
   composer?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendPrompt(); }
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#composer-provider')?.addEventListener('change', (e) => {
     state.selectedProvider = (e.target as HTMLSelectElement).value;
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#composer-role')?.addEventListener('change', (e) => {
     state.selectedRole = (e.target as HTMLSelectElement).value;
-  });
-  root.querySelector('#btn-send-prompt')?.addEventListener('click', () => void sendPrompt());
+  }, { signal: bindings?.signal });
+  root.querySelector('#btn-stop-turn')?.addEventListener('click', () => {
+    if (activeTurn) void call('CancelThreadTurn', activeTurn.dir, activeTurn.thread).catch(error => toast(String(error), 'error'));
+  }, { signal: bindings?.signal });
+  root.querySelector('#btn-send-prompt')?.addEventListener('click', () => void sendPrompt(), { signal: bindings?.signal });
   root.querySelector('#btn-handoff')?.addEventListener('click', async () => {
     if (!state.activeDir) return;
-    const md = await call<string>('BuildHandoff', state.activeDir, state.activeThreadId || 'general', state.promptDraft || 'Continue task', 'code', 'Resume from pending changes', []);
+    const md = await call<string>('BuildHandoff', state.activeDir, state.activeThreadId || 'default', state.promptDraft || 'Continue task', 'code', 'Resume from pending changes', []);
     pushMsg({ id: String(Date.now()), role: 'assistant', text: md, provider: 'aide', agentRole: 'handoff', time: nowTime() });
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLElement>('[data-quick-prompt]').forEach((el) =>
     el.addEventListener('click', () => {
       state.promptDraft = el.dataset.quickPrompt || '';
       render();
       (document.getElementById('composer-input') as HTMLTextAreaElement | null)?.focus();
-    })
+    }, { signal: bindings?.signal })
   );
 
   // Terminal
   root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
     state.terminalLog = '';
     render();
-  });
+  }, { signal: bindings?.signal });
   root.querySelector('#terminal-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const input = document.getElementById('terminal-input') as HTMLInputElement;
@@ -1046,26 +1136,26 @@ function bindEvents(root: HTMLElement) {
     }
     state.terminalRunning = false;
     render();
-  });
+  }, { signal: bindings?.signal });
 
   // File Explorer & Code Editor
-  root.querySelector('#btn-refresh-files')?.addEventListener('click', () => void refreshAll());
+  root.querySelector('#btn-refresh-files')?.addEventListener('click', () => void refreshAll(), { signal: bindings?.signal });
   root.querySelectorAll<HTMLElement>('[data-folder]').forEach((el) =>
     el.addEventListener('click', () => {
       const fp = el.dataset.folder || '';
       if (state.expandedFolders.has(fp)) state.expandedFolders.delete(fp);
       else state.expandedFolders.add(fp);
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-open-file]').forEach((el) =>
-    el.addEventListener('click', () => void openFile(el.dataset.openFile || ''))
+    el.addEventListener('click', () => void openFile(el.dataset.openFile || ''), { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-switch-tab]').forEach((el) =>
     el.addEventListener('click', () => {
       state.activeFile = el.dataset.switchTab || '';
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   root.querySelectorAll<HTMLElement>('[data-close-tab]').forEach((el) =>
     el.addEventListener('click', (e) => {
@@ -1074,13 +1164,8 @@ function bindEvents(root: HTMLElement) {
       state.openTabs = state.openTabs.filter((t) => t.path !== p);
       if (state.activeFile === p) state.activeFile = state.openTabs[0]?.path || '';
       render();
-    })
+    }, { signal: bindings?.signal })
   );
-  const editor = document.getElementById('code-editor') as HTMLTextAreaElement | null;
-  editor?.addEventListener('input', () => {
-    const tab = state.openTabs.find((t) => t.path === state.activeFile);
-    if (tab) tab.content = editor.value;
-  });
   root.querySelector('#btn-save-active-file')?.addEventListener('click', async () => {
     const tab = state.openTabs.find((t) => t.path === state.activeFile);
     if (!tab) return;
@@ -1088,7 +1173,7 @@ function bindEvents(root: HTMLElement) {
     tab.original = tab.content;
     state.statusText = `Saved ${tab.path}`;
     await refreshAll();
-  });
+  }, { signal: bindings?.signal });
 
   // Right-click Context Menu on File Explorer (inspired by t3pro)
   root.querySelectorAll<HTMLElement>('[data-ctx-file], [data-ctx-dir]').forEach((el) =>
@@ -1097,10 +1182,10 @@ function bindEvents(root: HTMLElement) {
       const isDir = !!el.dataset.ctxDir;
       state.ctxMenu = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 160), path: el.dataset.ctxDir || el.dataset.ctxFile || '', isDir };
       render();
-    })
+    }, { signal: bindings?.signal })
   );
   if (state.ctxMenu) {
-    window.addEventListener('click', () => { state.ctxMenu = null; render(); }, { once: true });
+    window.addEventListener('click', () => { state.ctxMenu = null; render(); }, { once: true, signal: bindings?.signal });
     root.querySelectorAll<HTMLElement>('[data-ctx-action]').forEach((btn) =>
       btn.addEventListener('click', async () => {
         const act = btn.dataset.ctxAction;
@@ -1121,9 +1206,39 @@ function bindEvents(root: HTMLElement) {
           }
         }
         render();
-      })
+      }, { signal: bindings?.signal })
     );
   }
 }
 
 void refreshAll();
+
+async function openFolder() {
+  try {
+    const result = await (await fetch('/desktop/folder', { method: 'POST' })).json();
+    if (!result.ok) throw new Error(result.error);
+    if (!result.data) return;
+    await call('InitCodespace', result.data, '');
+    state.activeDir = result.data;
+    state.activeThreadId = '';
+    await refreshAll();
+  } catch (error) {
+    toast(String(error), 'error');
+  }
+}
+
+installOverlayKeys(() => {
+  if (state.ctxMenu) state.ctxMenu = null;
+  else if (state.modal) state.modal = null;
+  else return false;
+  render();
+  return true;
+});
+applyTheme();
+void fetch('/desktop/profile', { method: 'POST' })
+  .then(response => response.json()).then(result => {
+    if (typeof result.data === 'string' && result.data) {
+      profileName = result.data;
+      render();
+    }
+  }).catch(() => {});

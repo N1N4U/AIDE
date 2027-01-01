@@ -117,6 +117,10 @@ func DownloadAndVerify(asset AssetInfo, dest string) (string, error) {
 	if asset.URL == "" {
 		return "", errors.New("asset URL is empty")
 	}
+	expected := strings.ToLower(strings.TrimSpace(asset.SHA256))
+	if decoded, err := hex.DecodeString(expected); err != nil || len(decoded) != sha256.Size {
+		return "", errors.New("update manifest has no valid SHA-256 checksum")
+	}
 	client := &http.Client{Timeout: 180 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, asset.URL, nil)
 	if err != nil {
@@ -137,8 +141,7 @@ func DownloadAndVerify(asset AssetInfo, dest string) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	actual := hex.EncodeToString(sum[:])
-	expected := strings.ToLower(strings.TrimSpace(asset.SHA256))
-	if expected != "" && actual != expected {
+	if actual != expected {
 		return "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expected, actual)
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
@@ -185,20 +188,38 @@ func ApplyAndRelaunch(currentVersion, buildSHA, channel string) (CheckResult, er
 $pidToWait = %d
 $src = '%s'
 $dst = '%s'
+$staged = $dst + '.update'
+$backup = $dst + '.previous'
+$log = Join-Path $env:TEMP 'aide-update-error.log'
 for ($i = 0; $i -lt 40; $i++) {
   if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
   Start-Sleep -Milliseconds 150
 }
-for ($i = 0; $i -lt 20; $i++) {
-  try {
-    Move-Item -Force -Path $src -Destination $dst -ErrorAction Stop
-    break
-  } catch {
-    Start-Sleep -Milliseconds 200
+try {
+  Copy-Item -LiteralPath $src -Destination $staged -Force -ErrorAction Stop
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      [IO.File]::Replace($staged, $dst, $backup)
+      break
+    } catch {
+      if ($i -eq 19) { throw }
+      Start-Sleep -Milliseconds 200
+    }
   }
+  try {
+    Start-Process -FilePath $dst -ErrorAction Stop
+  } catch {
+    [IO.File]::Replace($backup, $dst, $null)
+    throw
+  }
+  Remove-Item -LiteralPath $backup,$log -Force -ErrorAction SilentlyContinue
+} catch {
+  $_ | Out-String | Set-Content -LiteralPath $log
+  Add-Type -AssemblyName System.Windows.Forms
+  [void][Windows.Forms.MessageBox]::Show("AIDE could not install or launch the update. Details: $log", "AIDE Update")
+} finally {
+  Remove-Item -Force -LiteralPath $src,$staged,$PSCommandPath -ErrorAction SilentlyContinue
 }
-Start-Process -FilePath $dst
-Remove-Item -Force -Path $PSCommandPath -ErrorAction SilentlyContinue
 `, pid, escapePS(tmpNew), escapePS(exePath))
 		if err := os.WriteFile(scriptPath, []byte(ps), 0o644); err != nil {
 			return res, err

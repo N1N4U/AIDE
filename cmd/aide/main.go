@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/user"
 	"reflect"
 	"strings"
 
@@ -45,11 +46,46 @@ func main() {
 		},
 	})
 
-	wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:  "AIDE",
-		Width:  1440,
-		Height: 880,
-		URL:    "/",
+	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Frameless: true,
+		Title:     "AIDE",
+		Width:     1440,
+		Height:    880,
+		URL:       "/",
+	})
+	mux.HandleFunc("/desktop/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		switch r.URL.Path {
+		case "/desktop/folder":
+			path, err := wailsApp.Dialog.OpenFile().CanChooseFiles(false).CanChooseDirectories(true).
+				SetTitle("Select a codespace folder").PromptForSingleSelection()
+			if err != nil {
+				_ = json.NewEncoder(w).Encode(rpcResponse{Error: err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rpcResponse{OK: true, Data: path})
+			return
+		case "/desktop/profile":
+			name := os.Getenv("USERNAME")
+			if account, err := user.Current(); err == nil && account.Name != "" {
+				name = account.Name
+			}
+			_ = json.NewEncoder(w).Encode(rpcResponse{OK: true, Data: name})
+			return
+		case "/desktop/minimize":
+			window.Minimise()
+		case "/desktop/maximize":
+			window.ToggleMaximise()
+		case "/desktop/close":
+			window.Close()
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	if err := wailsApp.Run(); err != nil {
