@@ -169,6 +169,24 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	if err := encoder.Encode(user); err != nil {
 		return result, err
 	}
+	if len(history) == 0 {
+		if data, err := root.ReadFile(metaPath); err == nil {
+			var meta contextgit.ThreadMeta
+			if json.Unmarshal(data, &meta) == nil && meta.Title == "New Thread" {
+				title := []rune(strings.Join(strings.Fields(prompt), " "))
+				if len(title) > 64 {
+					title = append(title[:61], '.', '.', '.')
+				}
+				if len(title) > 0 {
+					meta.Title = string(title)
+					meta.UpdatedAt = now.UTC().Format(time.RFC3339)
+					if encoded, err := json.MarshalIndent(meta, "", "  "); err == nil {
+						_ = root.WriteFile(metaPath, append(encoded, '\n'), 0o644)
+					}
+				}
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	active := &runningTurn{cancel: cancel}
@@ -198,4 +216,20 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		result.Warning = "Checkpoint failed: " + err.Error()
 	}
 	return result, nil
+}
+func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.ThreadMeta, error) {
+	if !validThread.MatchString(id) || (parent != "" && !validThread.MatchString(parent)) {
+		return contextgit.ThreadMeta{}, errors.New("invalid thread ID")
+	}
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return contextgit.ThreadMeta{}, err
+	}
+	defer root.Close()
+	if parent != "" {
+		if _, err := root.Stat(".ai/threads/" + parent + "/meta.json"); err != nil {
+			return contextgit.ThreadMeta{}, err
+		}
+	}
+	return contextgit.CreateChildThread(dir, id, "New Thread", parent, nil)
 }

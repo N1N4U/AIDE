@@ -13,10 +13,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/N1N4U/AIDE/internal/proc"
 )
+
+var updateLock sync.Mutex
 
 const (
 	StableManifestURL = "https://github.com/N1N4U/AIDE/releases/latest/download/latest.json"
@@ -156,6 +159,15 @@ func DownloadAndVerify(asset AssetInfo, dest string) (string, error) {
 // ApplyAndRelaunch downloads & verifies the latest binary, spawns a detached helper
 // that waits for this PID to exit, swaps the executable in place, and auto-opens the new AIDE.
 func ApplyAndRelaunch(currentVersion, buildSHA, channel string) (CheckResult, error) {
+	if !updateLock.TryLock() {
+		return CheckResult{}, errors.New("an update is already running")
+	}
+	restarting := false
+	defer func() {
+		if !restarting {
+			updateLock.Unlock()
+		}
+	}()
 	res, err := Check(currentVersion, buildSHA, channel)
 	if err != nil {
 		return res, err
@@ -175,7 +187,7 @@ func ApplyAndRelaunch(currentVersion, buildSHA, channel string) (CheckResult, er
 		return res, err
 	}
 
-	tmpNew := filepath.Join(os.TempDir(), fmt.Sprintf("aide-update-%d.exe", time.Now().UnixNano()))
+	tmpNew := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".aide-update-%d.exe", time.Now().UnixNano()))
 	if _, err := DownloadAndVerify(AssetInfo{URL: res.DownloadURL, SHA256: res.SHA256}, tmpNew); err != nil {
 		_ = os.Remove(tmpNew)
 		return res, err
@@ -188,7 +200,6 @@ func ApplyAndRelaunch(currentVersion, buildSHA, channel string) (CheckResult, er
 $pidToWait = %d
 $src = '%s'
 $dst = '%s'
-$staged = $dst + '.update'
 $backup = $dst + '.previous'
 $log = Join-Path $env:TEMP 'aide-update-error.log'
 for ($i = 0; $i -lt 40; $i++) {
@@ -196,10 +207,9 @@ for ($i = 0; $i -lt 40; $i++) {
   Start-Sleep -Milliseconds 150
 }
 try {
-  Copy-Item -LiteralPath $src -Destination $staged -Force -ErrorAction Stop
   for ($i = 0; $i -lt 20; $i++) {
     try {
-      [IO.File]::Replace($staged, $dst, $backup)
+      [IO.File]::Replace($src, $dst, $backup)
       break
     } catch {
       if ($i -eq 19) { throw }
@@ -218,17 +228,21 @@ try {
   Add-Type -AssemblyName System.Windows.Forms
   [void][Windows.Forms.MessageBox]::Show("AIDE could not install or launch the update. Details: $log", "AIDE Update")
 } finally {
-  Remove-Item -Force -LiteralPath $src,$staged,$PSCommandPath -ErrorAction SilentlyContinue
+  Remove-Item -Force -LiteralPath $src,$PSCommandPath -ErrorAction SilentlyContinue
 }
 `, pid, escapePS(tmpNew), escapePS(exePath))
 		if err := os.WriteFile(scriptPath, []byte(ps), 0o644); err != nil {
+			_ = os.Remove(tmpNew)
 			return res, err
 		}
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath)
 		proc.HideWindow(cmd)
 		if err := cmd.Start(); err != nil {
+			_ = os.Remove(tmpNew)
+			_ = os.Remove(scriptPath)
 			return res, err
 		}
+		restarting = true
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			os.Exit(0)

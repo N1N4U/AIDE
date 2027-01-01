@@ -46,7 +46,7 @@ function language(path: string) {
   }
 }
 
-export function mountEditor(host: HTMLElement | null, key: string, file?: { path: string; content: string }) {
+export function mountEditor(host: HTMLElement | null, key: string, file?: { path: string; content: string }, onChange?: () => void) {
   if (current && current.host === host && current.key === key) return;
   current?.view.destroy();
   current = undefined;
@@ -55,7 +55,10 @@ export function mountEditor(host: HTMLElement | null, key: string, file?: { path
     parent: host,
     doc: file.content,
     extensions: [basicSetup, workbench, language(file.path), EditorView.updateListener.of(update => {
-      if (update.docChanged) file.content = update.state.doc.toString();
+      if (update.docChanged) {
+        file.content = update.state.doc.toString();
+        onChange?.();
+      }
     })],
   });
   current = { host, key, view };

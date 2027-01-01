@@ -101,6 +101,7 @@ type DriftReport struct {
 
 // ThreadMeta is stored at .ai/threads/<id>/meta.json.
 type ThreadMeta struct {
+	ParentID        string   `json:"parent_id,omitempty"`
 	ID              string   `json:"id"`
 	Title           string   `json:"title"`
 	ActiveNodes     []string `json:"active_nodes,omitempty"`
@@ -529,6 +530,10 @@ func Checkpoint(root, message string, verifiedNodes []string) (CommitRecord, err
 
 // CreateThread creates .ai/threads/<id>/ with meta.json and empty handoff.md.
 func CreateThread(root, id, title string, activeNodes []string) (ThreadMeta, error) {
+	return CreateChildThread(root, id, title, "", activeNodes)
+}
+
+func CreateChildThread(root, id, title, parent string, activeNodes []string) (ThreadMeta, error) {
 	if id == "" {
 		return ThreadMeta{}, errors.New("thread id is required")
 	}
@@ -540,6 +545,7 @@ func CreateThread(root, id, title string, activeNodes []string) (ThreadMeta, err
 	meta := ThreadMeta{
 		ID:          id,
 		Title:       title,
+		ParentID:    parent,
 		ActiveNodes: activeNodes,
 		CreatedAt:   now,
 		UpdatedAt:   now,
