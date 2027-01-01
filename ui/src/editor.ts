@@ -4,7 +4,8 @@ import { json } from '@codemirror/lang-json';
 import { css } from '@codemirror/lang-css';
 import { html } from '@codemirror/lang-html';
 import { markdown } from '@codemirror/lang-markdown';
-import { StreamLanguage } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
+import { HighlightStyle, syntaxHighlighting, StreamLanguage } from '@codemirror/language';
 import { cpp, java, csharp } from '@codemirror/legacy-modes/mode/clike';
 import { go } from '@codemirror/legacy-modes/mode/go';
 import { python } from '@codemirror/legacy-modes/mode/python';
@@ -28,6 +29,17 @@ const workbench = EditorView.theme({
   '.cm-cursor': { borderLeftColor: 'var(--theme-accent)' },
   '.cm-panels': { backgroundColor: 'var(--theme-bg-surface)', color: 'var(--theme-text)' },
 }, { dark: true });
+
+const darkSyntax = HighlightStyle.define([
+  { tag: [tags.keyword, tags.controlKeyword, tags.moduleKeyword], color: '#c586c0' },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: '#ce9178' },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: '#8ba66d' },
+  { tag: [tags.number, tags.bool, tags.null], color: '#b5cea8' },
+  { tag: [tags.variableName, tags.propertyName], color: '#9cdcfe' },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: '#dcdcaa' },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: '#4ec9b0' },
+  { tag: [tags.operator, tags.punctuation], color: '#d4d4d4' },
+]);
 
 function language(path: string) {
   const extension = path.split('.').pop()?.toLowerCase();
@@ -54,7 +66,7 @@ export function mountEditor(host: HTMLElement | null, key: string, file?: { path
   const view = new EditorView({
     parent: host,
     doc: file.content,
-    extensions: [basicSetup, workbench, language(file.path), EditorView.updateListener.of(update => {
+    extensions: [basicSetup, workbench, syntaxHighlighting(darkSyntax), language(file.path), EditorView.updateListener.of(update => {
       if (update.docChanged) {
         file.content = update.state.doc.toString();
         onChange?.();

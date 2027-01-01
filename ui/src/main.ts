@@ -99,7 +99,7 @@ const state = {
   settingsTab: 'general' as 'general' | 'about' | 'environments' | 'console' | 'notifications' | 'keybindings' | 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updating: '',
   updateInfo: null as UpdateResult | null,
-  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean }
+  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean; thread?: string; dir?: string }
 };
 
 function esc(s: string): string {
@@ -133,7 +133,7 @@ function buildTree(paths: string[], query: string): TreeNode[] {
     let curr = root;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
-      const isDir = i < parts.length - 1;
+      const isDir = p.endsWith('/') || i < parts.length - 1;
       const fullPath = parts.slice(0, i + 1).join('/');
       let child = curr.children.find((c) => c.name === part && c.isDir === isDir);
       if (!child) {
@@ -291,7 +291,7 @@ function renderSidebar(): string {
   return `
     <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
       <div class="frame-header">
-        <span class="crumb-current">${c ? `<button class="icon-btn" id="expand-codespaces" aria-label="Expand codespaces">${icons.folder}</button>` : "Codespaces"}</span>
+        <span class="crumb-current">${c ? `<button class="icon-btn" id="expand-codespaces" aria-label="Expand codespaces">${icons.folder}</button>` : `Codespaces <span class="codespace-count">${state.codespaces.length}</span>`}</span>
         ${c ? '' : `<button class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar">${icons.panelClose}</button>`}
       </div>
 
@@ -311,10 +311,6 @@ function renderSidebar(): string {
             <span style="font-size:11px;font-weight:700">${esc(cs.name.slice(0, 2).toUpperCase())}</span>
           </button>
         `).join('') : `
-          <div class="group-label">
-
-            <span class="faint">${list.length}</span>
-          </div>
           ${list.length === 0 ? `
             <div class="ds-tile" style="margin:4px 2px">
               <div class="muted" style="font-size:12px">No codespaces yet.</div>
@@ -334,13 +330,15 @@ function renderSidebar(): string {
                 </div>
                 ${expanded ? `
                   <div class="cs-threads">
-                    ${threads.length === 0 ? `
+                    ${`
                       <div class="thread-row ${isActive && !state.activeThreadId ? 'is-active' : ''}" data-select-thread="${esc(cs.path)}::default">
                         <span class="faint" style="display:flex">${icons.thread}</span>
                         <span class="cs-name">General</span>
                         ${isActive && !state.activeThreadId ? '<span class="active-dot"></span>' : ''}
                       </div>
-                    ` : renderThreadTree(cs.path, threads, isActive)}
+                    `}
+                    ${renderThreadTree(cs.path, threads, isActive, 'default', 1)}
+                    ${renderThreadTree(cs.path, threads, isActive)}
                   </div>
                 ` : ''}
               </div>
@@ -366,13 +364,46 @@ function renderSidebar(): string {
 
 const providerModels: Record<string, string> = {};
 let inspectedProvider = "";
+let updatingAntigravity = false;
+let pickerOpen = false;
 let codexEffort = '';
+async function createThread(dir: string, parent: string) {
+  const id = 'thread-' + crypto.randomUUID();
+  try {
+    await call('CreateWorkspaceThread', dir, id, parent);
+    state.activeDir = dir;
+    state.activeThreadId = id;
+    await refreshAll();
+    document.getElementById('composer-input')?.focus();
+  } catch (error) { toast(String(error), 'error'); }
+}
 function renderThreadTree(dir: string, threads: ThreadMeta[], current: boolean, parent = '', depth = 0): string {
   if (depth > 12) return '';
   return threads.filter(thread => (thread.parent_id || '') === parent).map(thread => {
     const active = current && state.activeThreadId === thread.id;
-    return `<div class="thread-row ${active ? 'is-active' : ''}" style="margin-left:${depth * 14}px" data-select-thread="${esc(dir)}::${esc(thread.id)}"><span aria-hidden="true">??</span><span class="cs-name">${esc(thread.title || thread.id)}</span><button class="icon-btn sm" data-new-thread="${esc(dir)}" data-parent-thread="${esc(thread.id)}" aria-label="New subthread">+</button></div>${renderThreadTree(dir, threads, current, thread.id, depth + 1)}`;
+    return `<div class="thread-row ${active ? 'is-active' : ''}" style="margin-left:${depth * 14}px" data-select-thread="${esc(dir)}::${esc(thread.id)}"><span class="thread-branch" aria-hidden="true">${icons.thread}</span><span class="cs-name">${esc(thread.title || thread.id)}</span><button class="icon-btn sm" data-new-thread="${esc(dir)}" data-parent-thread="${esc(thread.id)}" aria-label="New subthread">+</button></div>${renderThreadTree(dir, threads, current, thread.id, depth + 1)}`;
   }).join('');
+}
+function renderProviderPicker() {
+  const provider = state.providers.find(item => item.id === state.selectedProvider);
+  const selection = providerModels[state.selectedProvider] || '';
+  const codex = state.selectedProvider === 'codex';
+  const models = codex ? ['', 'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] : [''];
+  return `<div class="provider-picker">
+    <button class="ds-btn" id="provider-picker-trigger" aria-expanded="${pickerOpen}">${esc(provider?.name || state.selectedProvider)} &middot; ${esc(selection || 'Default')}${codex && codexEffort ? ' &middot; ' + esc(codexEffort) : ''}</button>
+    ${pickerOpen ? `<div class="provider-popover" aria-label="Provider and model selection">
+      <nav class="provider-picker-rail" aria-label="Providers">
+        ${state.providers.map(item => `<button class="tab-btn ${item.id === state.selectedProvider ? 'is-active' : ''}" title="${esc(item.name)}" data-pick-provider="${esc(item.id)}" ${item.installed ? '' : 'disabled'}>${esc(item.name)}</button>`).join('')}
+
+      </nav>
+      <section class="provider-picker-models"><input id="model-search" class="ds-input" placeholder="Search models" aria-label="Search models">
+        ${models.map(model => `<button class="tab-btn ${model === selection ? 'is-active' : ''}" data-pick-model="${esc(model)}">${esc(model || 'Provider default')}</button>`).join('')}
+      </section>
+      ${codex ? `<section class="provider-picker-effort"><b>Reasoning</b>
+        ${['', 'low', 'medium', 'high', 'xhigh'].map(effort => `<button class="tab-btn ${effort === codexEffort ? 'is-active' : ''}" data-pick-effort="${effort}">${effort === 'xhigh' ? 'Extra high' : effort || 'Default'}</button>`).join('')}
+      </section>` : ''}
+    </div>` : ''}
+  </div>`;
 }
 function renderChatPane(): string {
   const drift = state.status?.drift;
@@ -428,9 +459,10 @@ function renderChatPane(): string {
               <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
               <span>${esc(m.time)}</span>
             </div>
-            <div class="msg-bubble markdown">${renderMarkdown(m.text)}</div>
+            <div class="msg-bubble markdown">${m.provider === 'codex' && /Current user request|Reading additional input from stdin/.test(m.text) && /approval request failed|tokens used/.test(m.text) ? `<details><summary>Older Codex CLI transcript</summary>${renderMarkdown(m.text)}</details>` : renderMarkdown(m.text)}</div>
           </div>
         `).join('')}
+        ${activeTurn?.key === threadKey() && activeTurn.permission ? `<section class="ds-tile permission-card" aria-label="Agent request"><b>${activeTurn.permission.question ? 'Agent question' : 'Permission requested'}</b><p>${esc(activeTurn.permission.title || 'Antigravity requests permission')}</p><div class="row">${activeTurn.permission.options.map(option => `<button class="ds-btn" data-permission-option="${esc(option.optionId)}">${esc(option.name)}</button>`).join('')}<button class="ds-btn" data-permission-option="">Cancel</button></div></section>` : ''}
         ${activeTurn?.key === threadKey() ? `<div class="msg msg-ai"><div class="msg-head">Running</div><div class="msg-bubble" id="turn-progress">${esc(activeTurn.text)}</div></div>` : ''}
       </div>
 
@@ -439,11 +471,7 @@ function renderChatPane(): string {
           <div id="composer-suggestions" class="composer-suggestions" hidden></div><textarea class="composer-input" id="composer-input" placeholder="Ask anything. @ files, $ nodes, / commands">${esc(state.promptDraft)}</textarea>
           <div class="composer-bar">
 
-            <details class="provider-picker"><summary>${esc(state.providers.find(item => item.id === state.selectedProvider)?.name || state.selectedProvider)} ? ${esc(providerModels[state.selectedProvider] || 'Default')}${state.selectedProvider === 'codex' && codexEffort ? ' ? ' + esc(codexEffort) : ''}</summary>
-              <div class="provider-popover"><label>Provider <select id="composer-provider">${state.providers.map(item => `<option value="${esc(item.id)}" ${item.id === state.selectedProvider ? 'selected' : ''} ${item.installed ? '' : 'disabled'}>${esc(item.name)}${item.installed ? '' : ' (missing)'}</option>`).join('')}<option disabled>Antigravity (ACP unavailable)</option></select></label>
-              ${state.selectedProvider === 'codex' ? `<label>Model <select id="provider-model">${['', 'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'].map(model => `<option value="${model}" ${(providerModels.codex || '') === model ? 'selected' : ''}>${model || 'Provider default'}</option>`).join('')}</select></label><label>Reasoning <select id="provider-effort">${['', 'low', 'medium', 'high', 'xhigh'].map(value => `<option value="${value}" ${value === codexEffort ? 'selected' : ''}>${value || 'Provider default'}</option>`).join('')}</select></label>` : ''}
-              </div>
-            </details>
+            ${renderProviderPicker()}
             <select class="composer-select" id="composer-role" title="Agent role preset">
               ${(state.roles.length ? state.roles : [{ role: 'coder', provider: 'codex' }]).map((r) => `<option value="${esc(r.role)}" ${r.role === state.selectedRole ? 'selected' : ''}>${esc(r.role)}</option>`).join('')}
             </select>
@@ -458,11 +486,13 @@ function renderChatPane(): string {
   `;
 }
 
-const terminals = new Map<string, { selected: number; next: number; sessions: { id: number; log: string; running: boolean; draft: string }[] }>();
+let terminalModule: Promise<typeof import('./terminal')> | undefined;
+const terminalKey = (dir: string, id: number) => JSON.stringify([dir,id]);
+const terminals = new Map<string, { selected: number; next: number; sessions: { id: number }[] }>();
 function terminalGroup() {
   let group = terminals.get(state.activeDir);
   if (!group) {
-    const session = { id: 1, log: "", running: false, draft: "" };
+    const session = { id: 1 };
     group = { selected: session.id, next: 2, sessions: [session] };
     terminals.set(state.activeDir, group);
   }
@@ -474,16 +504,11 @@ function renderMarkdown(input: string) {
 }
 function renderTerminalInner(): string {
   const group = terminalGroup();
-  const session = group.sessions.find(item => item.id === group.selected)!;
+
   return `
     <div class="terminal-wrap">
-      <div class="terminal-tabs">${group.sessions.map(item => `<span class="terminal-tab ${item.id === group.selected ? 'is-active' : ''}"><button class="tab-btn" data-terminal="${item.id}">Terminal ${item.id}</button><button class="icon-btn terminal-close" data-close-terminal="${item.id}" aria-label="Close Terminal ${item.id}" ${item.running ? "disabled" : ""}>${icons.close}</button></span>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
-      <div class="terminal-out" id="terminal-out">${esc(session.log)}</div>
-      <form class="terminal-prompt" id="terminal-form">
-        <span class="muted">›</span>
-        <input id="terminal-input" value="${esc(session.draft)}" placeholder="${state.activeDir ? 'Run command in codespace…' : 'Open a codespace first'}" ${session.running ? 'disabled' : ''} />
-        ${session.running ? '<span class="ds-badge ds-badge-amber pulsing">running</span>' : ''}
-      </form>
+      <div class="terminal-tabs">${group.sessions.map(item => `<span class="terminal-tab ${item.id === group.selected ? 'is-active' : ''}"><button class="tab-btn" data-terminal="${item.id}">Terminal ${item.id}</button><button class="icon-btn terminal-close" data-close-terminal="${item.id}" aria-label="Close Terminal ${item.id}">${icons.close}</button></span>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
+      ${state.activeDir ? '<div id="native-terminal-host"></div>' : '<p class="muted terminal-empty">Open a codespace to start a shell.</p>'}
     </div>
   `;
 }
@@ -677,9 +702,9 @@ function renderModal(): string {
     sBody = `<h3>Providers on this device</h3>
       <div class="provider-settings">
         <nav aria-label="Provider list">${state.providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Detected' : 'Missing'}</small></button>`).join('')}</nav>
-        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code></div><p class="muted">Sign in using the provider's own CLI.</p>` : 'Detecting local runtimes.'}</section>
+        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in using the provider's own CLI.</p>` : 'Detecting local runtimes.'}</section>
       </div>
-      <p class="muted">Antigravity uses ACP. AIDE currently supports one-shot CLI turns.</p>`;
+      <p class="muted">Antigravity uses the local agy ACP runtime. Sign in with agy login.</p>`;
   } else if (state.settingsTab === 'rules') {
     sBody = `
       <div class="ds-tile">
@@ -749,13 +774,15 @@ function renderModal(): string {
 function renderContextMenu(): string {
   const m = state.ctxMenu;
   if (!m) return '';
+  if (m.thread !== undefined) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="branch-thread">New subthread</button></div>`;
   if (m.codespace) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="remove-codespace">Remove from AIDE</button></div>`;
   return `
     <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
-      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File…</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File</button><button class="ctx-item" data-ctx-action="newfolder">New Folder</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
       <button class="ctx-item" data-ctx-action="mention">Add @${esc(m.path.split('/').pop() || m.path)} to Chat</button>
       <button class="ctx-item" data-ctx-action="copypath">Copy Relative Path</button>
-      <button class="ctx-item" data-ctx-action="refresh">Refresh Explorer</button>
+      <button class="ctx-item" data-ctx-action="rename-entry">Rename</button><button class="ctx-item" data-ctx-action="delete-entry">Delete</button>
+
     </div>
   `;
 }
@@ -764,7 +791,8 @@ let bindings: AbortController | undefined;
 let profileName = "Local user";
 
 let editorModule: Promise<typeof import("./editor")> | undefined;
-let activeTurn: { dir: string; thread: string; key: string; text: string } | undefined;
+type PermissionCard = { question: boolean; id: string; title: string; options: { optionId: string; name: string }[] };
+let activeTurn: { dir: string; thread: string; key: string; text: string; permission?: PermissionCard } | undefined;
 let dialogTrigger: HTMLElement | null = null;
 let tabsDir = "";
 function saveEditor() {
@@ -787,7 +815,6 @@ function render() {
   const previousModal = root.querySelector('.modal-card');
   if (state.modal && !previousModal) dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const prevScroll = document.getElementById('chat-scroll')?.scrollTop;
-  const prevTermScroll = document.getElementById('terminal-out')?.scrollTop;
 
   const l = state.layout;
   const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
@@ -817,7 +844,7 @@ function render() {
   bindings = new AbortController();
   morphdom(root, template, {
     childrenOnly: true,
-    onBeforeElChildrenUpdated: element => element.id !== 'code-editor',
+    onBeforeElChildrenUpdated: element => element.id !== 'code-editor' && element.id !== 'native-terminal-host',
   });
   const editorHost = root.querySelector<HTMLElement>('#code-editor');
   if (editorHost || editorModule) {
@@ -843,8 +870,17 @@ function render() {
     const el = document.getElementById('chat-scroll');
     if (el) el.scrollTop = prevScroll;
   }
-  const term = document.getElementById('terminal-out');
-  if (term) term.scrollTop = prevTermScroll ?? term.scrollHeight;
+  const terminalHost = root.querySelector<HTMLElement>('#native-terminal-host');
+  if (terminalHost && state.activeDir) {
+    const dir = state.activeDir;
+    const id = terminalGroup().selected;
+    terminalModule ??= import('./terminal');
+    void terminalModule.then(module => {
+      if (terminalHost.isConnected && state.activeDir === dir && terminalGroup().selected === id) {
+        module.mountTerminal(terminalHost, terminalKey(dir, id), dir, call);
+      }
+    }).catch(error => toast(String(error), 'error'));
+  }
 
   saveEditor();
   bindEvents(root);
@@ -859,7 +895,7 @@ async function sendPrompt() {
   state.promptDraft = '';
   pushMsg({ id: String(Date.now()), role: 'user', text, time: nowTime() });
   state.promptRunning = true;
-  const turn = { dir: state.activeDir, thread, key, text: '' };
+  const turn: NonNullable<typeof activeTurn> = { dir: state.activeDir, thread, key, text: '' };
   activeTurn = turn;
   render();
   let reading = false;
@@ -867,8 +903,17 @@ async function sendPrompt() {
     if (reading) return;
     reading = true;
     try {
-      const output = await call<string>('ReadTurnProgress', turn.dir, turn.thread);
-      if (activeTurn !== turn || !output || output === turn.text) return;
+      const [output, permission] = await Promise.all([
+        call<string>('ReadTurnProgress', turn.dir, turn.thread),
+        call<PermissionCard | null>('ReadTurnPermission', turn.dir, turn.thread),
+      ]);
+      if (activeTurn !== turn) return;
+      if (permission?.id !== turn.permission?.id) {
+        turn.permission = permission ?? undefined;
+        if (output) turn.text = output;
+        render();
+      }
+      if (!output || output === turn.text) return;
       turn.text = output;
       const view = document.getElementById('turn-progress');
       if (view && threadKey() === turn.key) view.textContent = output;
@@ -897,6 +942,19 @@ async function sendPrompt() {
 }
 
 function bindEvents(root: HTMLElement) {
+  root.querySelector('#update-antigravity')?.addEventListener('click', async () => {
+    if (updatingAntigravity) return;
+    updatingAntigravity = true;
+    render();
+    try {
+      await call('UpdateAntigravity');
+      providerScan = undefined;
+      loadProviders();
+      toast('Antigravity update check completed');
+    } catch (error) { toast(String(error), 'error'); }
+    finally { updatingAntigravity = false; render(); }
+  }, { signal: bindings?.signal });
+
   root.querySelectorAll<HTMLButtonElement>('[data-inspect-provider]').forEach(button => button.addEventListener('click', () => {
     inspectedProvider = button.dataset.inspectProvider || '';
     render();
@@ -917,11 +975,6 @@ function bindEvents(root: HTMLElement) {
       update();
     }, { signal: bindings?.signal }));
   }
-  root.querySelectorAll<HTMLElement>('[data-select-cs]').forEach(row => row.addEventListener('contextmenu', event => {
-    event.preventDefault();
-    state.ctxMenu = { x: Math.min(event.clientX, window.innerWidth - 210), y: Math.min(event.clientY, window.innerHeight - 60), path: row.dataset.selectCs!, isDir: false, codespace: true };
-    render();
-  }, { signal: bindings?.signal }));
 
   root.querySelector('#expand-codespaces')?.addEventListener('click', () => { state.sidebarCollapsed = false; void persistSettings(); render(); }, { signal: bindings?.signal });
   root.querySelector('#btn-brand')?.addEventListener('click', () => {
@@ -1052,14 +1105,7 @@ function bindEvents(root: HTMLElement) {
   root.querySelectorAll<HTMLElement>('[data-new-thread]').forEach((el) =>
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const dir = el.dataset.newThread || state.activeDir;
-      const id = 'thread-' + crypto.randomUUID();
-      void call('CreateWorkspaceThread', dir, id, el.dataset.parentThread || '').then(async () => {
-        state.activeDir = dir;
-        state.activeThreadId = id;
-        await refreshAll();
-        document.getElementById('composer-input')?.focus();
-      }).catch(error => toast(String(error), 'error'));
+      void createThread(el.dataset.newThread || state.activeDir, el.dataset.parentThread || '');
     }, { signal: bindings?.signal })
   );
 
@@ -1215,15 +1261,42 @@ function bindEvents(root: HTMLElement) {
     if (e.key === 'Escape' && suggestions && !suggestions.hidden) { suggestions.hidden = true; return; }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendPrompt(); }
   }, { signal: bindings?.signal });
-  root.querySelector('#provider-model')?.addEventListener('change', event => { providerModels[state.selectedProvider] = (event.currentTarget as HTMLSelectElement).value; render(); }, { signal: bindings?.signal });
-  root.querySelector('#provider-effort')?.addEventListener('change', event => { codexEffort = (event.currentTarget as HTMLSelectElement).value; render(); }, { signal: bindings?.signal });
-  root.querySelector('#composer-provider')?.addEventListener('change', (e) => {
-    state.selectedProvider = (e.target as HTMLSelectElement).value;
+  root.querySelector('#provider-picker-trigger')?.addEventListener('click', () => {
+    pickerOpen = !pickerOpen;
     render();
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-pick-provider], [data-pick-model], [data-pick-effort]').forEach(button => button.addEventListener('click', () => {
+    if (button.dataset.pickProvider) state.selectedProvider = button.dataset.pickProvider;
+    if (button.dataset.pickModel !== undefined) providerModels[state.selectedProvider] = button.dataset.pickModel;
+    if (button.dataset.pickEffort !== undefined) codexEffort = button.dataset.pickEffort;
+    render();
+  }, { signal: bindings?.signal }));
+  root.querySelector<HTMLInputElement>('#model-search')?.addEventListener('input', event => {
+    const query = (event.currentTarget as HTMLInputElement).value.trim().toLowerCase();
+    root.querySelectorAll<HTMLButtonElement>('[data-pick-model]').forEach(button => {
+      button.hidden = !button.textContent!.toLowerCase().includes(query);
+    });
+  }, { signal: bindings?.signal });
+  if (pickerOpen) document.addEventListener('pointerdown', event => {
+    if (!(event.target as HTMLElement).closest('.provider-picker')) {
+      pickerOpen = false;
+      render();
+    }
   }, { signal: bindings?.signal });
   root.querySelector('#composer-role')?.addEventListener('change', (e) => {
     state.selectedRole = (e.target as HTMLSelectElement).value;
   }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-permission-option]').forEach(button => button.addEventListener('click', async () => {
+    const turn = activeTurn;
+    const request = turn?.permission;
+    if (!turn || !request) return;
+    button.disabled = true;
+    try {
+      await call('RespondTurnPermission', turn.dir, turn.thread, request.id, button.dataset.permissionOption || '');
+      if (turn.permission?.id === request.id) turn.permission = undefined;
+      render();
+    } catch (error) { toast(String(error), 'error'); }
+  }, { signal: bindings?.signal }));
   root.querySelector('#btn-stop-turn')?.addEventListener('click', () => {
     if (activeTurn) void call('CancelThreadTurn', activeTurn.dir, activeTurn.thread).catch(error => toast(String(error), 'error'));
   }, { signal: bindings?.signal });
@@ -1242,43 +1315,6 @@ function bindEvents(root: HTMLElement) {
     }, { signal: bindings?.signal })
   );
 
-  root.querySelector('#terminal-form')?.addEventListener('submit', async event => {
-    event.preventDefault();
-    const dir = state.activeDir;
-    const group = terminalGroup();
-    const session = group.sessions.find(item => item.id === group.selected)!;
-    const cmd = session.draft.trim();
-    if (!dir || !cmd || session.running) return;
-    session.draft = '';
-    if (/^(clear|cls|clear-host)$/i.test(cmd)) {
-      session.log = '';
-      render();
-      document.getElementById('terminal-input')?.focus();
-      return;
-    }
-    session.running = true;
-    session.log += '\n> ' + cmd + '\n';
-    render();
-    try {
-      const result = await call<ShellResult>('RunShellCommand', dir, cmd);
-      session.log += result.output || '';
-      if (result.exit_code !== 0) session.log += '\n[exit ' + result.exit_code + ']\n';
-    } catch (error) {
-      session.log += String(error) + '\n';
-    } finally {
-      session.running = false;
-      render();
-      if (state.activeDir === dir && group.selected === session.id) {
-        const output = document.getElementById('terminal-out');
-        if (output) output.scrollTop = output.scrollHeight;
-        document.getElementById('terminal-input')?.focus();
-      }
-    }
-  }, { signal: bindings?.signal });
-  root.querySelector<HTMLInputElement>('#terminal-input')?.addEventListener('input', event => {
-    const group = terminalGroup();
-    group.sessions.find(item => item.id === group.selected)!.draft = (event.currentTarget as HTMLInputElement).value;
-  }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLButtonElement>('[data-terminal]').forEach(button => button.addEventListener('click', () => {
     terminalGroup().selected = Number(button.dataset.terminal);
     render();
@@ -1286,23 +1322,24 @@ function bindEvents(root: HTMLElement) {
   root.querySelectorAll<HTMLButtonElement>('[data-close-terminal]').forEach(button => button.addEventListener('click', () => {
     const group = terminalGroup();
     const id = Number(button.dataset.closeTerminal);
-    group.sessions = group.sessions.filter(session => session.id !== id || session.running);
-    if (!group.sessions.length) group.sessions.push({ id: group.next++, log: '', running: false, draft: '' });
+    const key = terminalKey(state.activeDir, id);
+    void terminalModule?.then(module => module.closeTerminal(key));
+    group.sessions = group.sessions.filter(session => session.id !== id);
+    if (!group.sessions.length) group.sessions.push({ id: group.next++ });
     if (!group.sessions.some(session => session.id === group.selected)) group.selected = group.sessions[0].id;
     render();
   }, { signal: bindings?.signal }));
   root.querySelector('#add-terminal')?.addEventListener('click', () => {
     const group = terminalGroup();
     const id = group.next++;
-    group.sessions.push({ id, log: '', running: false, draft: '' });
+    group.sessions.push({ id });
     group.selected = id;
     render();
-    document.getElementById('terminal-input')?.focus();
   }, { signal: bindings?.signal });
   root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
     const group = terminalGroup();
-    group.sessions.find(item => item.id === group.selected)!.log = '';
-    render();
+    const key = terminalKey(state.activeDir, group.selected);
+    void terminalModule?.then(module => module.clearTerminal(key));
   }, { signal: bindings?.signal });
 
   // File Explorer & Code Editor
@@ -1357,23 +1394,40 @@ function bindEvents(root: HTMLElement) {
     await refreshAll();
   }, { signal: bindings?.signal });
 
-  // Right-click Context Menu on File Explorer (inspired by t3pro)
-  root.querySelectorAll<HTMLElement>('[data-ctx-file], [data-ctx-dir]').forEach((el) =>
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      const isDir = !!el.dataset.ctxDir;
-      state.ctxMenu = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 160), path: el.dataset.ctxDir || el.dataset.ctxFile || '', isDir };
-      render();
-    }, { signal: bindings?.signal })
-  );
+  const openContext = (event: MouseEvent) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs]');
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const locator = target.dataset.selectThread;
+    const separator = locator?.lastIndexOf('::') ?? -1;
+    state.ctxMenu = {
+      x: Math.max(0, Math.min(event.clientX, window.innerWidth - 200)),
+      y: Math.max(0, Math.min(event.clientY, window.innerHeight - 165)),
+      path: target.dataset.ctxDir ?? target.dataset.ctxFile ?? target.dataset.selectCs ?? '',
+      isDir: target.dataset.ctxDir !== undefined,
+      codespace: target.dataset.selectCs !== undefined,
+      thread: locator?.slice(separator + 2),
+      dir: locator?.slice(0, separator),
+    };
+    render();
+  };
+  root.addEventListener('contextmenu', openContext, { capture: true, signal: bindings?.signal });
+  root.addEventListener('pointerup', event => {
+    if (event.button === 2) openContext(event);
+  }, { capture: true, signal: bindings?.signal });
   if (state.ctxMenu) {
-    window.addEventListener('click', () => { state.ctxMenu = null; render(); }, { once: true, signal: bindings?.signal });
+    window.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || (event.target as HTMLElement).closest('.ctx-menu')) return;
+      state.ctxMenu = null; render();
+    }, { signal: bindings?.signal });
     root.querySelectorAll<HTMLElement>('[data-ctx-action]').forEach((btn) =>
       btn.addEventListener('click', async () => {
         const act = btn.dataset.ctxAction;
         const target = state.ctxMenu;
         state.ctxMenu = null;
         if (!target) return;
+        if (act === 'branch-thread' && target.dir) await createThread(target.dir, target.thread || '');
         if (act === 'open') await openFile(target.path);
         if (act === 'mention') {
           state.promptDraft = `${state.promptDraft ? state.promptDraft + ' ' : ''}@${target.path} `;
@@ -1395,12 +1449,47 @@ function bindEvents(root: HTMLElement) {
             } catch (error) { toast(String(error), 'error'); }
           }
         }
-        if (act === 'refresh') await refreshAll();
+        if (act === 'rename-entry' || act === 'delete-entry') {
+          const dir = state.activeDir;
+          try {
+            if (act === 'rename-entry') {
+              const name = window.prompt('New name', target.path.split('/').pop())?.trim();
+              if (!name) { render(); return; }
+              await call('RenameWorkspaceEntry', dir, target.path, name);
+              if (state.activeDir === dir) {
+                const replacement = target.path.split('/').slice(0,-1).concat(name).join('/');
+                for (const tab of state.openTabs) {
+                  if (!tab.untitled && (tab.path === target.path || tab.path.startsWith(target.path + '/'))) {
+                    const next = replacement + tab.path.slice(target.path.length);
+                    if (state.activeFile === tab.path) state.activeFile = next;
+                    tab.path = next;
+                  }
+                }
+              }
+            } else if (window.confirm('Delete ' + target.path + '?')) {
+              await call('DeleteWorkspaceEntry', dir, target.path);
+              if (state.activeDir === dir) {
+                state.openTabs = state.openTabs.filter(tab => tab.untitled || tab.path !== target.path);
+                if (!state.openTabs.some(tab => tab.path === state.activeFile)) state.activeFile = state.openTabs[0]?.path || '';
+              }
+            }
+            await refreshAll();
+          } catch (error) { toast(String(error), 'error'); }
+        }
+        if (act === 'newfolder') {
+          const name = window.prompt('New folder name')?.trim();
+          if (name) {
+            try { await call('CreateWorkspaceFolder', state.activeDir, target.path + '/' + name); await refreshAll(); }
+            catch (error) { toast(String(error), 'error'); }
+          }
+        }
         if (act === 'newfile') {
           const name = window.prompt(`New file inside ${target.path}/`);
           if (name) {
-            await call('CreateEmptyFile', state.activeDir, `${target.path}/${name}`);
-            await refreshAll();
+            try {
+              await call('CreateEmptyFile', state.activeDir, `${target.path}/${name}`);
+              await refreshAll();
+            } catch (error) { toast(String(error), 'error'); }
           }
         }
         render();
@@ -1430,7 +1519,8 @@ async function openFolder() {
 }
 
 installOverlayKeys(() => {
-  if (state.ctxMenu) state.ctxMenu = null;
+  if (pickerOpen) pickerOpen = false;
+  else if (state.ctxMenu) state.ctxMenu = null;
   else if (state.modal) state.modal = null;
   else return false;
   render();

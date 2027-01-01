@@ -23,14 +23,16 @@ import (
 	"github.com/N1N4U/AIDE/internal/router"
 	"github.com/N1N4U/AIDE/internal/rules"
 	"github.com/N1N4U/AIDE/internal/settings"
+	"github.com/N1N4U/AIDE/internal/terminal"
 	"github.com/N1N4U/AIDE/internal/updater"
 	"github.com/N1N4U/AIDE/internal/worktree"
 )
 
 // Service exposes AIDE's Phase 1 + Phase 2 capabilities to the Wails v3 frontend.
 type Service struct {
-	version  string
-	buildSHA string
+	terminals terminal.Manager
+	version   string
+	buildSHA  string
 }
 
 // NewService constructs the AIDE application service.
@@ -277,7 +279,14 @@ func (s *Service) ListFiles(root string) ([]string, error) {
 		if err != nil {
 			return nil
 		}
-		out = append(out, filepath.ToSlash(rel))
+		if rel == "." {
+			return nil
+		}
+		entry := filepath.ToSlash(rel)
+		if d.IsDir() {
+			entry += "/"
+		}
+		out = append(out, entry)
 		if len(out) >= 300 {
 			return filepath.SkipAll
 		}
@@ -434,4 +443,64 @@ func (s *Service) RemoveCodespace(id string) error {
 	}
 	defer registry.Close()
 	return registry.Remove(id)
+}
+func (s *Service) CreateWorkspaceFolder(dir, name string) error {
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Mkdir(name, 0755)
+}
+func (s *Service) UpdateAntigravity() error {
+	if !turnLock.TryLock() {
+		return errors.New("finish the active chat turn before updating Antigravity")
+	}
+	defer turnLock.Unlock()
+	binary, err := exec.LookPath("agy")
+	if err != nil {
+		return errors.New("install the official Antigravity CLI and add agy to PATH first")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "update")
+	proc.HideWindow(cmd)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		detail := strings.TrimSpace(string(output))
+		if len(detail) > 2000 {
+			detail = detail[len(detail)-2000:]
+		}
+		return fmt.Errorf("Antigravity update: %w %s", err, detail)
+	}
+	return nil
+}
+func (s *Service) RenameWorkspaceEntry(dir, from, name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\:") {
+		return errors.New("enter a single file or folder name")
+	}
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	target := filepath.Join(filepath.Dir(from), name)
+	if _, err := root.Lstat(target); err == nil {
+		return errors.New("an entry with this name already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return root.Rename(from, target)
+}
+
+func (s *Service) DeleteWorkspaceEntry(dir, entry string) error {
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Remove(entry)
 }

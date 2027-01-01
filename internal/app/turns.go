@@ -13,6 +13,7 @@ import (
 
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/N1N4U/AIDE/internal/providers"
+	"github.com/google/uuid"
 )
 
 var validThread = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
@@ -20,11 +21,64 @@ var turnLock sync.Mutex
 var turnProgress sync.Map
 
 type runningTurn struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	text   strings.Builder
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	text       strings.Builder
+	permission *pendingPermission
 }
 
+type PermissionCard struct {
+	Question bool                         `json:"question"`
+	ID       string                       `json:"id"`
+	Title    string                       `json:"title"`
+	Options  []providers.PermissionOption `json:"options"`
+}
+type pendingPermission struct {
+	card     PermissionCard
+	selected chan string
+}
+
+func (s *Service) ReadTurnPermission(dir, thread string) *PermissionCard {
+	active, ok := turnProgress.Load(dir + "\x00" + thread)
+	if !ok {
+		return nil
+	}
+	turn := active.(*runningTurn)
+	turn.mu.Lock()
+	defer turn.mu.Unlock()
+	if turn.permission == nil {
+		return nil
+	}
+	return &turn.permission.card
+}
+func (s *Service) RespondTurnPermission(dir, thread, id, option string) error {
+	active, ok := turnProgress.Load(dir + "\x00" + thread)
+	if !ok {
+		return errors.New("turn is closed")
+	}
+	turn := active.(*runningTurn)
+	turn.mu.Lock()
+	defer turn.mu.Unlock()
+	request := turn.permission
+	if request == nil || request.card.ID != id {
+		return errors.New("permission request is closed")
+	}
+	if option != "" {
+		found := false
+		for _, candidate := range request.card.Options {
+			if candidate.ID == option {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("unknown permission option")
+		}
+	}
+	turn.permission = nil
+	request.selected <- option
+	return nil
+}
 func (s *Service) ReadTurnProgress(dir, thread string) string {
 	active, ok := turnProgress.Load(dir + "\x00" + thread)
 	if !ok {
@@ -153,6 +207,14 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	for _, message := range history[start:] {
 		fmt.Fprintf(&input, "\n\nPrevious %s message\n%s", message.Role, message.Text)
 	}
+	var titleMeta contextgit.ThreadMeta
+	if data, err := root.ReadFile(metaPath); err == nil {
+		_ = json.Unmarshal(data, &titleMeta)
+	}
+	wantsTitle := titleMeta.Title == "New Thread"
+	if wantsTitle {
+		input.WriteString("\n\nFor this new thread, put a short descriptive title on the first line starting with AIDE-TITLE: in your answer. Then respond normally. Do not include secrets or paths in the title.")
+	}
 	fmt.Fprintf(&input, "\n\nCurrent user request\n%s", prompt)
 
 	if err := root.MkdirAll(strings.TrimSuffix(path, "messages.jsonl"), 0755); err != nil {
@@ -169,37 +231,75 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	if err := encoder.Encode(user); err != nil {
 		return result, err
 	}
-	if len(history) == 0 {
-		if data, err := root.ReadFile(metaPath); err == nil {
-			var meta contextgit.ThreadMeta
-			if json.Unmarshal(data, &meta) == nil && meta.Title == "New Thread" {
-				title := []rune(strings.Join(strings.Fields(prompt), " "))
-				if len(title) > 64 {
-					title = append(title[:61], '.', '.', '.')
-				}
-				if len(title) > 0 {
-					meta.Title = string(title)
-					meta.UpdatedAt = now.UTC().Format(time.RFC3339)
-					if encoded, err := json.MarshalIndent(meta, "", "  "); err == nil {
-						_ = root.WriteFile(metaPath, append(encoded, '\n'), 0o644)
-					}
-				}
-			}
-		}
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	active := &runningTurn{cancel: cancel}
 	key := dir + "\x00" + thread
 	turnProgress.Store(key, active)
 	defer turnProgress.Delete(key)
-	output, err := providers.RunPrompt(ctx, provider, dir, role, input.String(), func(event providers.CanonicalEvent) {
-		if event.Type == "text_delta" {
-			active.mu.Lock()
-			active.text.WriteString(event.Text)
-			active.mu.Unlock()
+	var generatedTitle string
+	waitingTitle := wantsTitle
+	titleBuffer := ""
+	flushTitle := func(line string) {
+		if title, ok := strings.CutPrefix(strings.TrimSpace(line), "AIDE-TITLE:"); ok {
+			candidate := []rune(strings.Join(strings.Fields(title), " "))
+			if len(candidate) > 64 {
+				candidate = append(candidate[:61], '.', '.', '.')
+			}
+			if len(candidate) > 0 {
+				generatedTitle = string(candidate)
+			}
+			return
 		}
-	}, model, effort)
+		active.text.WriteString(line)
+	}
+	onText := func(text string) {
+		active.mu.Lock()
+		defer active.mu.Unlock()
+		if waitingTitle {
+			titleBuffer += text
+			line, remainder, found := strings.Cut(titleBuffer, "\n")
+			if !found && len(titleBuffer) <= 512 {
+				return
+			}
+			if found {
+				flushTitle(line + "\n")
+			} else {
+				active.text.WriteString(line)
+			}
+			text = remainder
+			waitingTitle = false
+			titleBuffer = ""
+		}
+		active.text.WriteString(text)
+	}
+
+	if provider == "antigravity" {
+		err = providers.RunAntigravity(ctx, dir, input.String(), onText, func(req providers.PermissionRequest) string {
+			pending := &pendingPermission{card: PermissionCard{ID: uuid.NewString(), Title: req.Title, Question: req.Question, Options: req.Options}, selected: make(chan string, 1)}
+			active.mu.Lock()
+			active.permission = pending
+			active.mu.Unlock()
+			select {
+			case decision := <-pending.selected:
+				return decision
+			case <-ctx.Done():
+				return ""
+			}
+		})
+	} else {
+		_, err = providers.RunPrompt(ctx, provider, dir, role, input.String(), func(event providers.CanonicalEvent) {
+			if event.Type == "text_delta" {
+				onText(event.Text)
+			}
+		}, model, effort)
+	}
+	if waitingTitle {
+		active.mu.Lock()
+		flushTitle(titleBuffer)
+		active.mu.Unlock()
+	}
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
@@ -207,6 +307,18 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		return result, err
 	}
 	now = time.Now()
+	if generatedTitle != "" {
+		titleMeta.Title = generatedTitle
+		titleMeta.UpdatedAt = now.UTC().Format(time.RFC3339)
+		if data, err := json.MarshalIndent(titleMeta, "", "  "); err == nil {
+			if err := root.WriteFile(metaPath, append(data, '\n'), 0644); err != nil {
+				result.Warning = "Could not save thread title: " + err.Error()
+			}
+		}
+	}
+	active.mu.Lock()
+	output := active.text.String()
+	active.mu.Unlock()
 	assistant := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "assistant", Text: output, Time: now.Format("15:04"), Provider: provider}
 	if err := encoder.Encode(assistant); err != nil {
 		return result, err
@@ -226,7 +338,7 @@ func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.Thre
 		return contextgit.ThreadMeta{}, err
 	}
 	defer root.Close()
-	if parent != "" {
+	if parent != "" && parent != "default" {
 		if _, err := root.Stat(".ai/threads/" + parent + "/meta.json"); err != nil {
 			return contextgit.ThreadMeta{}, err
 		}

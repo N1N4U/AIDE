@@ -36,6 +36,7 @@ type CanonicalEvent struct {
 
 // KnownProviders defines official unmodified CLIs AIDE can spawn locally.
 var KnownProviders = []Info{
+	{ID: "antigravity", Name: "Antigravity", Binary: "agy", Protocol: "acp"},
 	{ID: "claude", Name: "Claude Code", Binary: "claude", Protocol: "cli"},
 	{ID: "codex", Name: "OpenAI Codex CLI", Binary: "codex", Protocol: "cli"},
 	{ID: "opencode", Name: "OpenCode", Binary: "opencode", Protocol: "cli"},

@@ -22,6 +22,7 @@ var (
 
 func main() {
 	svc := appservice.NewService(version, buildSHA)
+	defer svc.CloseTerminals()
 
 	distFS, err := fs.Sub(aide.UIAssets, "ui/dist")
 	if err != nil {
@@ -47,12 +48,13 @@ func main() {
 	})
 
 	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Frameless:  true,
-		StartState: application.WindowStateMaximised,
-		Title:      "AIDE",
-		Width:      1440,
-		Height:     880,
-		URL:        "/",
+		Frameless:                  true,
+		DefaultContextMenuDisabled: true,
+		StartState:                 application.WindowStateMaximised,
+		Title:                      "AIDE",
+		Width:                      1440,
+		Height:                     880,
+		URL:                        "/",
 	})
 	mux.HandleFunc("/desktop/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

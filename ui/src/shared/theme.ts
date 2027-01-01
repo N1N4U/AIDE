@@ -34,12 +34,12 @@ export function appearanceMarkup() {
   const colors = load();
   return '<label class="theme-row">File icons <select id="file-icons" class="composer-select" title="File icons"><option value="outline">Outline</option><option value="language"' +
     (localStorage.getItem('aide.file-icons') === 'language' ? ' selected' : '') +
-    '>Language colors</option></select></label><h3>Workbench colors</h3>' + tokens.map(token => {
+    '>Language colors</option></select></label><div class="row"><h3>Workbench colors</h3><span class="spacer"></span><button class="ds-btn" id="reset-theme">Reset colors</button></div>' + tokens.map(token => {
     const saved = colors[token] || '';
     const value = /^#[0-9a-f]{6}$/i.test(saved) ? saved : defaults[token];
     return '<label class="theme-row">' + token.replaceAll('-', ' ') +
       '<input type="color" data-theme-color="' + token + '" value="' + value + '"></label>';
-  }).join('') + '<div class="row"><button class="ds-btn" id="reset-theme">Reset colors</button><label class="theme-import">Import VS Code color theme <input id="import-theme" type="file" accept=".json,application/json"></label></div>';
+  }).join('') + '<div class="row"><label class="theme-import">Import VS Code color theme <input id="import-theme" type="file" accept=".json,application/json"></label></div>';
 }
 export function bindAppearance(root: ParentNode, signal: AbortSignal) {
   root.querySelectorAll<HTMLInputElement>('[data-theme-color]').forEach(input => {
