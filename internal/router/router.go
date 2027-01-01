@@ -125,7 +125,9 @@ func BuildHandoff(root, threadID, goal, stage, nextStep string, activeNodes []st
 	}
 	content := b.String()
 	if threadID != "" {
-		_, _ = contextgit.WriteHandoff(root, threadID, content)
+		if _, err := contextgit.WriteHandoff(root, threadID, content); err != nil {
+			return "", err
+		}
 	}
 	return content, nil
 }

@@ -1,7 +1,7 @@
 ; Inno Setup script for AIDE (Universal Windows AMD64 + ARM64 Online Setup Wizard)
 ; Modeled on N1N4U/dcp deploy/dcp-setup.iss — single .exe download, no ports/tunnels.
 #ifndef ReleaseTag
-  #define ReleaseTag "dev"
+  #define ReleaseTag "stable"
 #endif
 #define AppName "AIDE"
 #define AppVersion "0.2.0"

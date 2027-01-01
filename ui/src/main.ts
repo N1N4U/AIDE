@@ -1,7 +1,7 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import morphdom from 'morphdom';
-import { enhanceSelects, toast, installOverlayKeys } from './shared/ui';
+import { enhanceSelects, toast, installOverlayKeys, requestDialog } from './shared/ui';
 import { appearanceMarkup, applyTheme, bindAppearance } from './shared/theme';
 const desktopRuntime = '/wails/runtime.js';
 void import(/* @vite-ignore */ desktopRuntime).catch(() => {});
@@ -112,6 +112,9 @@ function nowTime(): string {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function rememberedThread(dir: string) {
+  return localStorage.getItem('aide.last-thread:' + dir) || '';
+}
 function threadKey(): string {
   return `${state.activeDir}::${state.activeThreadId || 'default'}`;
 }
@@ -222,18 +225,38 @@ async function refreshAll() {
     }
     state.codespaces = (await call<CodespaceEntry[]>('ListCodespaces')) || [];
     loadProviders();
-    void Promise.all(state.codespaces.map(async cs => {
-      state.threadsByDir[cs.path] = await call<ThreadMeta[]>('ListThreads', cs.path).catch(() => []) || [];
-    })).then(render);
 
     if (!state.activeDir && state.codespaces.length > 0) {
       state.activeDir = (state.codespaces.find(entry => entry.path === localStorage.getItem('aide.last-workspace')) || state.codespaces[0]).path;
+      state.activeThreadId = rememberedThread(state.activeDir);
       state.expandedDirs.add(state.activeDir);
     }
+    void Promise.all(state.codespaces.filter(cs => cs.path !== state.activeDir).map(async cs => {
+      if (!state.threadsByDir[cs.path]) state.threadsByDir[cs.path] = await call<ThreadMeta[]>('ListThreads', cs.path).catch(() => []) || [];
+    })).then(render);
     if (state.activeDir) {
       state.expandedDirs.add(state.activeDir);
       const dir = state.activeDir;
+      const requested = state.activeThreadId;
+      const threads = await call<ThreadMeta[]>('ListThreads', dir) || [];
+      state.threadsByDir[dir] = threads;
+      if (state.activeDir !== dir || state.activeThreadId !== requested) return;
+      const selected = requested || 'default';
+      const available = threads.filter(item => {
+        const seen = new Set<string>();
+        let current: ThreadMeta | undefined = item;
+        while (current) {
+          if (current.archived || current.deleted || seen.has(current.id)) return false;
+          seen.add(current.id);
+          current = threads.find(parent => parent.id === current?.parent_id);
+        }
+        return true;
+      });
+      if (!available.some(thread => thread.id === selected) && !(state.showArchived && threads.some(thread => thread.id === selected))) {
+        state.activeThreadId = available[0]?.id || '';
+      }
       const thread = state.activeThreadId || 'default';
+      if (available.some(item => item.id === thread)) localStorage.setItem('aide.last-thread:' + dir, thread);
       const key = threadKey();
       void call<StatusResp>('GetStatus', dir).then(status => {
         if (state.activeDir === dir) { state.status = status; render(); }
@@ -283,7 +306,21 @@ async function openFile(relPath: string) {
 function renderSidebar(): string {
   const c = state.sidebarCollapsed;
   const q = state.sidebarQuery.trim().toLowerCase();
-  const list = state.codespaces.filter(cs => cs.name.toLowerCase().includes(q));
+  const matchingThreads = (dir: string) => {
+    const threads = (state.threadsByDir[dir] || []).filter(thread => state.showArchived || (!thread.archived && !thread.deleted));
+    const matches = new Set<string>();
+    for (const thread of threads) {
+      if (!(thread.title || thread.id).toLowerCase().includes(q)) continue;
+      let cursor: ThreadMeta | undefined = thread;
+      while (cursor && !matches.has(cursor.id)) {
+        matches.add(cursor.id);
+        cursor = threads.find(item => item.id === cursor?.parent_id);
+      }
+    }
+    return threads.filter(thread => matches.has(thread.id));
+  };
+  const nameMatches = (cs: CodespaceEntry) => cs.name.toLowerCase().includes(q);
+  const list = state.codespaces.filter(cs => nameMatches(cs) || matchingThreads(cs.path).length > 0);
 
   return `
     <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
@@ -298,7 +335,7 @@ function renderSidebar(): string {
             <input class="ds-input" id="sidebar-search" value="${esc(state.sidebarQuery)}" placeholder="Search..." style="padding-left:28px" />
             <span class="faint" style="position:absolute;left:9px;top:9px;pointer-events:none;display:flex">${icons.search}</span>
           </div>
-          <button class="icon-btn ${state.showArchived ? 'is-active' : ''}" id="toggle-archived" aria-pressed="${state.showArchived}" title="Show archived and deleted threads">${icons.thread}</button>
+          <button class="icon-btn ${state.showArchived ? 'is-active' : ''}" id="toggle-archived" aria-pressed="${state.showArchived}" aria-label="Archived and deleted threads" title="Show archived and deleted threads"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM9 12h6"/></svg></button>
           <button class="icon-btn" id="btn-open-cs-modal" title="Open / Init Codespace" style="border-color:var(--ds-border);background:var(--ds-subtle)">${icons.plus}</button>
         </div>
       `}
@@ -316,26 +353,17 @@ function renderSidebar(): string {
             </div>
           ` : list.map((cs) => {
             const isActive = cs.path === state.activeDir;
-            const expanded = state.expandedDirs.has(cs.path);
-            const threads = state.threadsByDir[cs.path] || [];
+            const expanded = !!q || state.expandedDirs.has(cs.path);
+            const threads = nameMatches(cs) ? state.threadsByDir[cs.path] || [] : matchingThreads(cs.path);
             return `
               <div class="cs-block">
                 <div class="cs-row ${isActive ? 'is-active' : ''}" data-select-cs="${esc(cs.path)}">
                   <span class="faint" data-toggle-cs="${esc(cs.path)}" style="display:flex">${expanded ? icons.chevronDown : icons.chevron}</span>
-                  <span class="status-dot ${isActive ? 'online' : ''}"></span>
                   <span class="cs-name">${esc(cs.name)}</span>
                   <button class="icon-btn sm" data-new-thread="${esc(cs.path)}" title="New thread">${icons.plus}</button>
                 </div>
                 ${expanded ? `
                   <div class="cs-threads">
-                    ${`
-                      <div class="thread-row ${isActive && !state.activeThreadId ? 'is-active' : ''}" data-select-thread="${esc(cs.path)}::default">
-                        <span class="faint" style="display:flex">${icons.thread}</span>
-                        <span class="cs-name">General</span>
-                        ${isActive && !state.activeThreadId ? '<span class="active-dot"></span>' : ''}
-                      </div>
-                    `}
-                    ${renderThreadTree(cs.path, threads, isActive, 'default', 1)}
                     ${renderThreadTree(cs.path, threads, isActive)}
                   </div>
                 ` : ''}
@@ -402,12 +430,41 @@ async function chooseAttachments(folder: boolean) {
     render();
   } catch (error) { toast(String(error), 'error'); }
 }
-let threadDialog: { dir: string; id: string; title: string; action: 'trash' | 'rename' } | undefined;
 
 let inspectedProvider = "";
 let updatingAntigravity = false;
 let pickerOpen = false;
 let codexEffort = '';
+type ProviderPreference = {provider: string; model: string; effort: string};
+let preferenceThread: string | undefined;
+function preferenceKey() {
+  const space = state.codespaces.find(entry => entry.path === state.activeDir)?.id || state.activeDir;
+  return 'aide.provider.thread:' + space + ':' + (state.activeThreadId || 'default');
+}
+function restoreProviderPreference() {
+  const key = preferenceKey();
+  if (key === preferenceThread) return;
+  preferenceThread = key;
+  try {
+    const pref = JSON.parse(localStorage.getItem(key) || localStorage.getItem('aide.provider.default') || 'null') as ProviderPreference | null;
+    if (!pref) return;
+    state.selectedProvider = pref.provider;
+    providerModels[pref.provider] = pref.model;
+    codexEffort = pref.effort;
+    const ready = readyProviders();
+    if (ready.length && !ready.some(item => item.id === pref.provider)) {
+      state.selectedProvider = ready[0].id;
+      codexEffort = '';
+    }
+  } catch { /* ignore invalid persisted preferences */ }
+}
+function saveProviderPreference() {
+  if (!state.selectedProvider) return;
+  const value = JSON.stringify({provider:state.selectedProvider, model:providerModels[state.selectedProvider] || '', effort:codexEffort});
+  localStorage.setItem(preferenceKey(), value);
+  localStorage.setItem('aide.provider.default', value);
+}
+
 async function createThread(dir: string, parent: string) {
   const id = 'thread-' + crypto.randomUUID();
   try {
@@ -421,7 +478,7 @@ async function createThread(dir: string, parent: string) {
 function renderThreadTree(dir: string, threads: ThreadMeta[], current: boolean, parent = '', depth = 0): string {
   if (depth > 12) return '';
   return threads.filter(thread => ((!thread.deleted && !thread.archived) || state.showArchived) && (thread.parent_id || '') === parent).sort((a,b) => Number(!!b.pinned) - Number(!!a.pinned)).map(thread => {
-    const active = current && state.activeThreadId === thread.id;
+    const active = current && (state.activeThreadId || 'default') === thread.id;
     return `<div class="thread-row ${active ? 'is-active' : ''}" style="margin-left:${depth * 14}px" data-select-thread="${esc(dir)}::${esc(thread.id)}"><span class="thread-branch" aria-hidden="true">${icons.thread}</span><span class="cs-name">${thread.pinned ? '&#9733; ' : ''}${esc(thread.title || thread.id)}${thread.deleted ? ' (deleted)' : thread.archived ? ' (archived)' : ''}${thread.unread ? ' &bull;' : ''}</span><button class="icon-btn sm" data-new-thread="${esc(dir)}" data-parent-thread="${esc(thread.id)}" aria-label="New subthread">+</button></div>${renderThreadTree(dir, threads, current, thread.id, depth + 1)}`;
   }).join('');
 }
@@ -459,8 +516,8 @@ function renderChatPane(): string {
   const drift = state.status?.drift;
   const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
   const csName = state.status?.codespace.name || 'No Codespace';
-  const activeThread = (state.threadsByDir[state.activeDir] || []).find((t) => t.id === state.activeThreadId);
-  const threadLabel = activeThread?.title || state.activeThreadId || 'General';
+  const activeThread = (state.threadsByDir[state.activeDir] || []).find((t) => t.id === (state.activeThreadId || 'default'));
+  const threadLabel = activeThread?.title || 'Thread';
   const msgs = currentMessages();
 
   return `
@@ -485,7 +542,7 @@ function renderChatPane(): string {
             <img src="./logo.svg" alt="AIDE" class="chat-welcome-logo" />
             <h2>${state.activeDir ? esc(csName) : 'Welcome to AIDE'}</h2>
             <p>${state.activeDir
-              ? 'Ask your local AI CLI to plan, edit, or audit code. Context Git tracks every file hash automatically and keeps your graph fresh.'
+              ? 'Ask me to plan, edit, or audit code'
               : 'Open or initialize a project folder from the left sidebar to start working with Context Git, rules, and local AI CLIs.'}</p>
             <div class="row" style="justify-content:center;flex-wrap:wrap;margin-top:4px">
               ${state.activeDir ? `
@@ -574,10 +631,10 @@ function openTerminalTab(folder = '.', worktree = '') {
   const id = group.next++;
   group.sessions.push({ id, folder, worktree });
   group.selected = id;
-  if (state.mode === 'chat') state.sideTab = 'terminal';
+  state.sideTab = 'terminal';
   render();
 }
-function renderChatSidePane(): string {
+function renderChatSidePane(code = false): string {
   const nodes = state.status?.nodes || [];
   const drift = state.status?.drift;
   const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
@@ -627,7 +684,7 @@ function renderChatSidePane(): string {
         ${state.commits.slice().reverse().slice(0, 20).map((c) => `
           <div class="ds-tile">
             <div class="row"><b class="mono" style="font-size:12px">${esc(c.id)}</b>${c.git_sha ? `<span class="ds-badge">${esc(c.git_sha)}</span>` : ''}<span class="spacer"></span><span class="faint" style="font-size:10px">${esc((c.created_at || '').slice(11, 16))}</span></div>
-            <div class="muted" style="font-size:12px">${esc(c.message)}</div><details><summary>Changed files</summary><pre class="code-block">${esc([...(c.added || []).map(path => "+ " + path), ...(c.modified || []).map(path => "~ " + path), ...(c.deleted || []).map(path => "- " + path)].join("\n") || "No recorded changes")}</pre></details>
+            <div class="muted" style="font-size:12px">${esc(c.message.startsWith('auto:') ? 'Workspace changes collected at the end of a turn' : c.message)}</div><details><summary>Changed files</summary><pre class="code-block">${esc([...(c.added || []).map(path => "+ " + path), ...(c.modified || []).map(path => "~ " + path), ...(c.deleted || []).map(path => "- " + path)].join("\n") || "No recorded changes")}</pre></details>
           </div>
         `).join('') || '<div class="muted" style="font-size:12px;padding:8px">No checkpoints yet.</div>'}
       </div>
@@ -647,7 +704,7 @@ function renderChatSidePane(): string {
   }
 
   return `
-    <aside class="frame frame-side">
+    <aside class="frame ${code ? 'frame-terminal-bottom' : 'frame-side'}">
       <div class="tab-strip">
         ${(['terminal', 'graph', 'checkpoints', 'rules'] as const).map((t) => `
           <button class="tab-btn ${state.sideTab === t ? 'is-active' : ''}" data-side-tab="${t}">${t === 'checkpoints' ? 'Git' : t[0].toUpperCase() + t.slice(1)}</button>
@@ -691,9 +748,7 @@ function renderCodeEditorStack(): string {
 
       <div class="splitter splitter-h" data-resize="editor"></div>
 
-      <section class="frame frame-terminal-bottom">
-        ${renderTerminalInner()}
-      </section>
+      ${renderChatSidePane(true)}
     </div>
   `;
 }
@@ -838,7 +893,7 @@ async function changeThread(dir: string, id: string, action: string, title = '')
     await call('UpdateThread', dir, id, action, title);
     if ((action === 'trash' || action === 'archive') && state.activeDir === dir) {
       const threads = state.threadsByDir[dir] || [];
-      let cursor = state.activeThreadId;
+      let cursor = state.activeThreadId || 'default';
       const seen = new Set<string>();
       while (cursor && !seen.has(cursor)) {
         if (cursor === id) { state.activeThreadId = ''; break; }
@@ -846,14 +901,8 @@ async function changeThread(dir: string, id: string, action: string, title = '')
         cursor = threads.find(thread => thread.id === cursor)?.parent_id || '';
       }
     }
-    threadDialog = undefined;
     await refreshAll();
   } catch (error) { toast(String(error), 'error'); render(); }
-}
-function renderThreadDialog() {
-  if (!threadDialog) return '';
-  const deleting = threadDialog.action === 'trash';
-  return `<div class="modal-backdrop"><form id="thread-action-form" class="modal-card ds-tile" role="dialog" aria-modal="true" aria-labelledby="thread-action-title"><b id="thread-action-title">${deleting ? 'Delete thread?' : 'Rename thread'}</b>${deleting ? `<p>Move <strong>${esc(threadDialog.title)}</strong> and its subthreads out of the active list? You can restore it from the archived and deleted view.</p>` : `<input class="ds-input" name="title" value="${esc(threadDialog.title)}" aria-label="Thread title" maxlength="100" required>`}<div class="row"><span class="spacer"></span><button type="button" class="ds-btn" id="cancel-thread-action">Cancel</button><button class="ds-btn ds-btn-primary" type="submit">${deleting ? 'Delete thread' : 'Save title'}</button></div></form></div>`;
 }
 function renderContextMenu(): string {
   const m = state.ctxMenu;
@@ -899,6 +948,7 @@ function saveEditor() {
   } catch { /* Storage may be full. */ }
 }
 function render() {
+  restoreProviderPreference();
   if (tabsDir !== state.activeDir) {
     tabsDir = state.activeDir;
     try {
@@ -931,7 +981,6 @@ function render() {
     ${renderModal()}
     ${state.updating ? `<div class="modal-backdrop update-overlay"><section class="modal-card ds-tile" role="alertdialog" aria-modal="true" aria-label="AIDE update"><b>AIDE update</b><progress aria-label="Update progress"></progress><p role="status">${esc(state.updating)}</p></section></div>` : ''}
     ${renderContextMenu()}
-    ${renderThreadDialog()}
   `;
 
   const template = document.createElement('div');
@@ -1047,15 +1096,6 @@ async function sendPrompt() {
 }
 
 function bindEvents(root: HTMLElement) {
-  root.querySelector('#cancel-thread-action')?.addEventListener('click', () => { threadDialog = undefined; render(); }, { signal: bindings?.signal });
-  root.querySelector<HTMLFormElement>('#thread-action-form')?.addEventListener('submit', event => {
-    event.preventDefault();
-    const pending = threadDialog;
-    const form = event.currentTarget as HTMLFormElement;
-    if (!pending) return;
-    form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled = true;
-    void changeThread(pending.dir, pending.id, pending.action, String(new FormData(form).get('title') || ''));
-  }, { signal: bindings?.signal });
   root.querySelector('#update-antigravity')?.addEventListener('click', async () => {
     if (updatingAntigravity) return;
     updatingAntigravity = true;
@@ -1204,7 +1244,7 @@ function bindEvents(root: HTMLElement) {
       const d = el.dataset.selectCs || '';
       state.activeDir = d;
       state.expandedDirs.add(d);
-      state.activeThreadId = '';
+      state.activeThreadId = rememberedThread(d);
       await refreshAll();
     }, { signal: bindings?.signal })
   );
@@ -1285,7 +1325,6 @@ function bindEvents(root: HTMLElement) {
   root.querySelector('#btn-welcome-snapshot')?.addEventListener('click', async () => {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
     state.sideTab = 'graph';
-    state.mode = 'chat';
     render();
   }, { signal: bindings?.signal });
   root.querySelector('#btn-build-snapshot')?.addEventListener('click', async () => {
@@ -1307,7 +1346,7 @@ function bindEvents(root: HTMLElement) {
   }, { signal: bindings?.signal });
   root.querySelector('#btn-check-update')?.addEventListener('click', async () => {
     try {
-      state.updateInfo = await call<UpdateResult>('CheckUpdate', 'dev');
+      state.updateInfo = await call<UpdateResult>('CheckUpdate', 'stable');
       state.statusText = state.updateInfo.update_available ? `Update available: ${state.updateInfo.latest_version}` : 'Up to date';
     } catch (e) {
       state.statusText = `Update check failed: ${e}`;
@@ -1319,7 +1358,7 @@ function bindEvents(root: HTMLElement) {
     state.updating = 'Downloading and verifying the release. AIDE will restart automatically.';
     render();
     try {
-      const result = await call<UpdateResult>('ApplyUpdate', 'dev');
+      const result = await call<UpdateResult>('ApplyUpdate', 'stable');
       if (result.update_available) {
         state.updating = 'Update verified. Restarting AIDE?';
         render();
@@ -1397,7 +1436,7 @@ function bindEvents(root: HTMLElement) {
   root.querySelectorAll<HTMLButtonElement>('[data-toggle-provider]').forEach(button => button.addEventListener('click', () => {
     const id = button.dataset.toggleProvider!;
     if (configuredProviders.has(id)) configuredProviders.delete(id);
-    else { configuredProviders.add(id); state.selectedProvider = id; addingProviders = false; }
+    else { configuredProviders.add(id); state.selectedProvider = id; codexEffort = ''; saveProviderPreference(); addingProviders = false; }
     localStorage.setItem('aide.providers', JSON.stringify([...configuredProviders]));
     if (!readyProviders().some(provider => provider.id === state.selectedProvider)) state.selectedProvider = readyProviders()[0]?.id || '';
     render();
@@ -1425,8 +1464,9 @@ function bindEvents(root: HTMLElement) {
   }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLButtonElement>('[data-pick-provider], [data-pick-model], [data-pick-effort]').forEach(button => button.addEventListener('click', () => {
     if (button.dataset.pickProvider) { state.selectedProvider = button.dataset.pickProvider; codexEffort = ''; loadCatalog(state.selectedProvider); }
-    if (button.dataset.pickModel !== undefined) { providerModels[state.selectedProvider] = button.dataset.pickModel; codexEffort = ''; }
+    if (button.dataset.pickModel !== undefined) { providerModels[state.selectedProvider] = button.dataset.pickModel; codexEffort = ''; pickerOpen = false; }
     if (button.dataset.pickEffort !== undefined) codexEffort = button.dataset.pickEffort;
+    saveProviderPreference();
     render();
   }, { signal: bindings?.signal }));
   root.querySelector<HTMLInputElement>('#model-search')?.addEventListener('input', event => {
@@ -1461,9 +1501,14 @@ function bindEvents(root: HTMLElement) {
   root.querySelector('#btn-send-prompt')?.addEventListener('click', () => void sendPrompt(), { signal: bindings?.signal });
   root.querySelector('#btn-handoff')?.addEventListener('click', async () => {
     if (!state.activeDir) return;
-    const md = await call<string>('BuildHandoff', state.activeDir, state.activeThreadId || 'default', state.promptDraft || 'Continue task', 'code', 'Resume from pending changes', []);
-    pushMsg({ id: String(Date.now()), role: 'assistant', text: md, provider: 'aide', agentRole: 'handoff', time: nowTime() });
-    render();
+    const thread = state.activeThreadId || 'default';
+    const meta = state.threadsByDir[state.activeDir]?.find(item => item.id === thread);
+    const lastRequest = currentMessages().slice().reverse().find(message => message.role === 'user');
+    const goal = state.promptDraft.trim() || lastRequest?.text || meta?.title || 'Continue task';
+    try {
+      const md = await call<string>('BuildHandoff', state.activeDir, thread, goal, 'code', '', meta?.active_nodes || []);
+      await requestDialog({ title: 'Handoff saved', description: '.ai/threads/' + thread + '/handoff.md', preview: md, submit: 'Done' });
+    } catch (error) { toast(String(error), 'error'); }
   }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLElement>('[data-quick-prompt]').forEach((el) =>
     el.addEventListener('click', () => {
@@ -1535,7 +1580,7 @@ function bindEvents(root: HTMLElement) {
   root.querySelector('#btn-save-active-file')?.addEventListener('click', async () => {
     const tab = state.openTabs.find((t) => t.path === state.activeFile);
     if (!tab) return;
-    const path = tab.untitled ? window.prompt('Save Markdown file as', tab.path)?.trim() : tab.path;
+    const path = tab.untitled ? await requestDialog({ title: 'Save Markdown file', label: 'Workspace-relative path', initial: tab.path, submit: 'Save' }) : tab.path;
     if (!path) return;
     const content = tab.content;
     try {
@@ -1587,7 +1632,11 @@ function bindEvents(root: HTMLElement) {
           const thread = state.threadsByDir[target.dir]?.find(item => item.id === target.thread);
           if (thread) {
             if (action === 'trash' || action === 'rename') {
-              threadDialog = { dir: target.dir, id: thread.id, title: thread.title, action };
+              render();
+              const value = action === 'trash'
+                ? await requestDialog({ title: 'Delete thread?', description: thread.title + ' and its subthreads will move out of the active list. You can restore them from the archive view.', submit: 'Delete thread', destructive: true })
+                : await requestDialog({ title: 'Rename thread', label: 'Thread title', initial: thread.title, submit: 'Save title' });
+              if (value !== null) await changeThread(target.dir, thread.id, action, value);
             } else if (action === 'copy') {
               try { await navigator.clipboard.writeText(target.dir + ' :: ' + thread.id); toast('Thread reference copied'); }
               catch (error) { toast(String(error), 'error'); }
@@ -1623,7 +1672,7 @@ function bindEvents(root: HTMLElement) {
           const dir = state.activeDir;
           try {
             if (act === 'rename-entry') {
-              const name = window.prompt('New name', target.path.split('/').pop())?.trim();
+              const name = await requestDialog({ title: 'Rename', label: 'New name', initial: target.path.split('/').pop(), submit: 'Rename' });
               if (!name) { render(); return; }
               await call('RenameWorkspaceEntry', dir, target.path, name);
               if (state.activeDir === dir) {
@@ -1636,7 +1685,7 @@ function bindEvents(root: HTMLElement) {
                   }
                 }
               }
-            } else if (window.confirm('Delete ' + target.path + '?')) {
+            } else if (await requestDialog({ title: 'Delete item?', description: target.path, submit: 'Delete', destructive: true }) !== null) {
               await call('DeleteWorkspaceEntry', dir, target.path);
               if (state.activeDir === dir) {
                 state.openTabs = state.openTabs.filter(tab => tab.untitled || tab.path !== target.path);
@@ -1647,14 +1696,14 @@ function bindEvents(root: HTMLElement) {
           } catch (error) { toast(String(error), 'error'); }
         }
         if (act === 'newfolder') {
-          const name = window.prompt('New folder name')?.trim();
+          const name = await requestDialog({ title: 'New folder', label: 'Folder name', submit: 'Create' });
           if (name) {
             try { await call('CreateWorkspaceFolder', state.activeDir, (target.path ? target.path + '/' : '') + name); await refreshAll(); }
             catch (error) { toast(String(error), 'error'); }
           }
         }
         if (act === 'newfile') {
-          const name = window.prompt(`New file inside ${target.path}/`);
+          const name = await requestDialog({ title: 'New file', description: target.path || 'Workspace root', label: 'File name', submit: 'Create' });
           if (name) {
             try {
               await call('CreateEmptyFile', state.activeDir, (target.path ? target.path + '/' : '') + name);
@@ -1680,7 +1729,7 @@ async function openFolder() {
     state.status = null;
     state.files = [];
     state.activeDir = result.data;
-    state.activeThreadId = '';
+    state.activeThreadId = rememberedThread(result.data);
     render();
     await refreshAll();
   } catch (error) {
@@ -1689,8 +1738,7 @@ async function openFolder() {
 }
 
 installOverlayKeys(() => {
-  if (threadDialog) threadDialog = undefined;
-  else if (attachmentMenu) attachmentMenu = false;
+  if (attachmentMenu) attachmentMenu = false;
   else if (pickerOpen) pickerOpen = false;
   else if (state.ctxMenu) state.ctxMenu = null;
   else if (state.modal) state.modal = null;

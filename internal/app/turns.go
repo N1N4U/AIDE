@@ -167,6 +167,11 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	}
 	defer turnLock.Unlock()
 	var result ThreadTurn
+	if thread == "default" {
+		if err := ensureInitialThread(dir); err != nil {
+			return result, err
+		}
+	}
 	path, err := threadPath(thread, "messages.jsonl")
 	if err != nil {
 		return result, err
@@ -247,6 +252,10 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			return result, err
 		}
 		input.WriteString(content)
+	}
+	baseline, baselineErr := contextgit.DetectDrift(dir)
+	if baselineErr == nil && len(baseline.Added)+len(baseline.Modified)+len(baseline.Deleted) > 0 {
+		_, baselineErr = s.Checkpoint(dir, "Workspace changes present before the agent turn", nil)
 	}
 
 	if err := root.MkdirAll(strings.TrimSuffix(path, "messages.jsonl"), 0755); err != nil {
@@ -384,8 +393,16 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		}
 	}
 	result.Messages = append(history, user, assistant)
-	if _, err := s.Checkpoint(dir, "auto: "+provider+"/"+role+" turn", nil); err != nil {
-		result.Warning = "Checkpoint failed: " + err.Error()
+	if baselineErr != nil {
+		result.Warning = strings.TrimSpace(result.Warning + " Automatic checkpoint skipped: " + baselineErr.Error())
+	} else {
+		drift, err := contextgit.DetectDrift(dir)
+		if err == nil && len(drift.Added)+len(drift.Modified)+len(drift.Deleted) > 0 {
+			_, err = s.Checkpoint(dir, "Workspace changes observed during "+provider+"/"+role+" turn", nil)
+		}
+		if err != nil {
+			result.Warning = strings.TrimSpace(result.Warning + " Checkpoint failed: " + err.Error())
+		}
 	}
 	return result, nil
 }

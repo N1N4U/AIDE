@@ -85,7 +85,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $shortSha = "${{ github.sha }}".Substring(0,7)
-          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.2.0-dev+$shortSha" }
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.2.0+$shortSha" }
           go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X main.version=$ver -X main.buildSHA=$shortSha" -o "dist\aide-windows-${{ matrix.arch }}.exe" ./cmd/aide
       - uses: actions/upload-artifact@v4
         with:
@@ -108,7 +108,7 @@ jobs:
             }
           }
           $iscc = if (Get-Command iscc -ErrorAction SilentlyContinue) { "iscc" } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "stable" }
           & $iscc "/DReleaseTag=$tag" "deploy\aide-windows-setup.iss"
       - uses: actions/upload-artifact@v4
         with:
@@ -138,9 +138,9 @@ jobs:
             TAG="${{ github.ref_name }}"
             VERSION="${TAG#v}"
           else
-            TAG="dev"
+            TAG="stable"
             SHORT_SHA="${GITHUB_SHA::7}"
-            VERSION="0.2.0-dev+${SHORT_SHA}"
+            VERSION="0.2.0+${SHORT_SHA}"
           fi
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           NOTES="$(git log -n 10 --pretty='- %s (`%h`)' )"
@@ -172,9 +172,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
-          name: ${{ github.ref_type == 'tag' && format('AIDE {0}', github.ref_name) || 'AIDE Dev Build' }}
-          prerelease: ${{ github.ref_type != 'tag' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'stable' }}
+          name: ${{ github.ref_type == 'tag' && format('AIDE {0}', github.ref_name) || 'AIDE' }}
+          prerelease: false
+          make_latest: true
           files: |
             dist/aide-windows-amd64.exe
             dist/aide-windows-arm64.exe

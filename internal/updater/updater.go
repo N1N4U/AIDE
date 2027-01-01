@@ -65,9 +65,9 @@ func PlatformKey() string {
 
 // FetchManifest downloads and parses latest.json from GitHub Releases.
 func FetchManifest(channel string) (Manifest, error) {
-	url := DevManifestURL
-	if channel == "stable" {
-		url = StableManifestURL
+	url := StableManifestURL
+	if channel == "dev" {
+		url = DevManifestURL
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, url, nil)

@@ -5,17 +5,17 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/google/uuid"
 )
 
+var initialThreadLock sync.Mutex
+
 func (s *Service) UpdateThread(dir, thread, action, title string) (contextgit.ThreadMeta, error) {
 	var meta contextgit.ThreadMeta
-	if thread == "default" {
-		return meta, errors.New("General is a permanent workspace thread")
-	}
 	path, err := threadPath(thread, "meta.json")
 	if err != nil {
 		return meta, err
@@ -78,7 +78,7 @@ func (s *Service) UpdateThread(dir, thread, action, title string) (contextgit.Th
 
 func threadIsAvailable(root *os.Root, id string) error {
 	seen := map[string]bool{}
-	for id != "" && id != "default" {
+	for id != "" {
 		if seen[id] {
 			return errors.New("thread has an invalid parent cycle")
 		}
@@ -101,4 +101,43 @@ func threadIsAvailable(root *os.Root, id string) error {
 		id = meta.ParentID
 	}
 	return nil
+}
+func ensureInitialThread(dir string) error {
+	initialThreadLock.Lock()
+	defer initialThreadLock.Unlock()
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	initial := ".ai/threads/default"
+	if _, err := root.Stat(initial + "/meta.json"); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	title := "General"
+	if _, err := root.Stat(initial); errors.Is(err, os.ErrNotExist) {
+		threads, err := contextgit.ListThreads(root.Name())
+		if err != nil || len(threads) > 0 {
+			return err
+		}
+		title = "New Thread"
+	} else if err != nil {
+		return err
+	}
+	if err := root.MkdirAll(initial, 0755); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	data, err := json.MarshalIndent(contextgit.ThreadMeta{ID: "default", Title: title, CreatedAt: now, UpdatedAt: now}, "", "  ")
+	if err != nil {
+		return err
+	}
+	temp := initial + "/meta." + uuid.NewString() + ".tmp"
+	defer root.Remove(temp)
+	if err := root.WriteFile(temp, append(data, '\n'), 0644); err != nil {
+		return err
+	}
+	return root.Rename(temp, initial+"/meta.json")
 }

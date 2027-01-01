@@ -79,7 +79,11 @@ func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
 		return codespace.Meta{}, err
 	}
 	defer reg.Close()
-	return codespace.Init(dir, name, reg)
+	meta, err := codespace.Init(dir, name, reg)
+	if err != nil {
+		return meta, err
+	}
+	return meta, ensureInitialThread(dir)
 }
 
 func (s *Service) RelocateCodespace(dir string) (codespace.Meta, error) {
@@ -176,6 +180,9 @@ func (s *Service) BuildSnapshot(dir, stage string) (string, error) {
 }
 
 func (s *Service) ListThreads(dir string) ([]contextgit.ThreadMeta, error) {
+	if err := ensureInitialThread(dir); err != nil {
+		return nil, err
+	}
 	return contextgit.ListThreads(dir)
 }
 
@@ -184,6 +191,17 @@ func (s *Service) CreateThread(dir, id, title string, activeNodes []string) (con
 }
 
 func (s *Service) BuildHandoff(dir, threadID, goal, stage, nextStep string, activeNodes []string) (string, error) {
+	if !validThread.MatchString(threadID) {
+		return "", errors.New("invalid thread ID")
+	}
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if err := threadIsAvailable(root, threadID); err != nil {
+		return "", err
+	}
 	return router.BuildHandoff(dir, threadID, goal, stage, nextStep, activeNodes)
 }
 
