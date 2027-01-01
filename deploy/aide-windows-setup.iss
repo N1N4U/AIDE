@@ -41,8 +41,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addpath"; Description: "Add AIDE to user PATH"
-Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
-Name: "autostart"; Description: "Start AIDE automatically when signing in to Windows"; Flags: unchecked
 
 [Files]
 Source: "..\deploy\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,19 +48,85 @@ Source: "..\deploy\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"
 Name: "{group}\Uninstall AIDE"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath('{app}')
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AIDE"; ValueData: """{app}\{#AppExeName}"""; Tasks: autostart
+
+[UninstallDelete]
+Type: files; Name: "{autodesktop}\AIDE.lnk"
 
 [Run]
-; Launch AIDE checkbox on final Finish page (checked by default)
-Filename: "{app}\{#AppExeName}"; Description: "Open AIDE"; Flags: nowait postinstall skipifsilent
-; Auto-launch AIDE after silent installs/updates
-Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
+; Silent updates have no Finish page.
+Filename: "{app}\{#AppExeName}"; Flags: nowait skipifnotsilent; Check: CanLaunchAIDE
 
 [Code]
+const
+  StartupKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  InstallSucceeded: Boolean;
+  DesktopOption, StartupOption, LaunchOption: TNewCheckBox;
+
+function CanLaunchAIDE(): Boolean;
+begin
+  Result := InstallSucceeded;
+end;
+
+function AddFinishOption(Caption: String; Row: Integer; Checked: Boolean): TNewCheckBox;
+begin
+  Result := TNewCheckBox.Create(WizardForm);
+  Result.Parent := WizardForm.FinishedLabel.Parent;
+  Result.Left := WizardForm.FinishedLabel.Left;
+  Result.Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12 + Row * 24);
+  Result.Width := WizardForm.FinishedLabel.Width;
+  Result.Height := ScaleY(22);
+  Result.Caption := Caption;
+  Result.Checked := Checked;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpFinished) or WizardSilent or not InstallSucceeded then
+    exit;
+
+  DesktopOption := AddFinishOption('Create a desktop shortcut', 0,
+    FileExists(ExpandConstant('{autodesktop}\AIDE.lnk')));
+  StartupOption := AddFinishOption('Start AIDE automatically when signing in to Windows', 1,
+    RegValueExists(HKCU, StartupKey, 'AIDE'));
+  LaunchOption := AddFinishOption('Open AIDE', 2, True);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  ExePath, ShortcutPath, AppDir: String;
+  ResultCode: Integer;
+begin
+  Result := True;
+  if (CurPageID <> wpFinished) or WizardSilent or (LaunchOption = nil) then
+    exit;
+
+  ExePath := ExpandConstant('{app}\{#AppExeName}');
+  AppDir := ExpandConstant('{app}');
+  ShortcutPath := ExpandConstant('{autodesktop}\AIDE.lnk');
+  if DesktopOption.Checked then
+    CreateShellLink(ShortcutPath, 'AIDE', ExePath, '', AppDir,
+      ExpandConstant('{app}\icon.ico'), 0, SW_SHOWNORMAL)
+  else if FileExists(ShortcutPath) then
+    DeleteFile(ShortcutPath);
+
+  if StartupOption.Checked then
+  begin
+    if not RegWriteStringValue(HKCU, StartupKey, 'AIDE', '"' + ExePath + '"') then
+      MsgBox('Could not enable AIDE startup at sign-in.', mbError, MB_OK);
+  end
+  else
+    RegDeleteValue(HKCU, StartupKey, 'AIDE');
+
+  if LaunchOption.Checked then
+    if not ExecAsOriginalUser(ExePath, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      MsgBox('Could not open AIDE: ' + SysErrorMessage(ResultCode), mbError, MB_OK);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -137,7 +201,8 @@ begin
   if CurStep = ssPostInstall then
   begin
     ErrMsg := DownloadAndVerify();
-    if ErrMsg <> '' then
+    InstallSucceeded := ErrMsg = '';
+    if not InstallSucceeded then
       MsgBox(ErrMsg, mbCriticalError, MB_OK);
   end;
 end;
@@ -166,6 +231,7 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    RegDeleteValue(HKCU, StartupKey, 'AIDE');
     Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM aide.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if not UninstallSilent then
     begin
