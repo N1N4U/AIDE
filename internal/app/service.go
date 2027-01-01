@@ -17,9 +17,11 @@ import (
 	"github.com/N1N4U/AIDE/internal/codespace"
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/N1N4U/AIDE/internal/lean"
+	"github.com/N1N4U/AIDE/internal/proc"
 	"github.com/N1N4U/AIDE/internal/providers"
 	"github.com/N1N4U/AIDE/internal/router"
 	"github.com/N1N4U/AIDE/internal/rules"
+	"github.com/N1N4U/AIDE/internal/settings"
 	"github.com/N1N4U/AIDE/internal/updater"
 	"github.com/N1N4U/AIDE/internal/worktree"
 )
@@ -339,6 +341,7 @@ func (s *Service) RunShellCommand(dir, command string) (ShellResult, error) {
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", command)
 	}
+	proc.HideWindow(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -384,5 +387,15 @@ func (s *Service) CreateEmptyFile(root, relPath string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// LoadSettings reads global %AppData%\AIDE\settings.json.
+func (s *Service) LoadSettings() (settings.Settings, error) {
+	return settings.Load()
+}
+
+// SaveSettings persists global %AppData%\AIDE\settings.json (layout sizes, mode, tabs).
+func (s *Service) SaveSettings(cfg settings.Settings) (settings.Settings, error) {
+	return settings.Save(cfg)
 }
 

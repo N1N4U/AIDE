@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/N1N4U/AIDE/internal/codespace"
+	"github.com/N1N4U/AIDE/internal/proc"
 	"gopkg.in/yaml.v3"
 )
 
@@ -134,6 +135,7 @@ func GitHEAD(root string) string {
 		return ""
 	}
 	cmd := exec.Command("git", "-C", root, "rev-parse", "--short", "HEAD")
+	proc.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -149,6 +151,7 @@ func GitDiffSince(root, sinceSHA string, relFiles []string) (string, error) {
 	args := []string{"-C", root, "diff", sinceSHA, "--"}
 	args = append(args, relFiles...)
 	cmd := exec.Command("git", args...)
+	proc.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

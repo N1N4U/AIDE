@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/N1N4U/AIDE/internal/proc"
 )
 
 // Info describes a detected official local AI CLI on PATH (clean-room BYOS pattern).
@@ -57,6 +59,7 @@ func probeVersion(binary string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "--version")
+	proc.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -119,6 +122,7 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 
 	emit("turn_started", "")
 	cmd := exec.CommandContext(ctx, lp, args...)
+	proc.HideWindow(cmd)
 	cmd.Dir = workDir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

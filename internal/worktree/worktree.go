@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/N1N4U/AIDE/internal/contextgit"
+	"github.com/N1N4U/AIDE/internal/proc"
 )
 
 // Info represents a Git worktree attached to a repository.
@@ -29,6 +30,7 @@ func Create(root, threadID, branch string) (Info, error) {
 	}
 	wtPath := filepath.Join(root, ".ai", "cache", "worktrees", threadID)
 	cmd := exec.Command("git", "-C", root, "worktree", "add", "-b", branch, wtPath)
+	proc.HideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return Info{}, fmt.Errorf("git worktree add failed: %s: %w", strings.TrimSpace(string(out)), err)
@@ -41,7 +43,9 @@ func List(root string) ([]Info, error) {
 	if !contextgit.HasGit(root) {
 		return nil, nil
 	}
-	out, err := exec.Command("git", "-C", root, "worktree", "list", "--porcelain").Output()
+	cmd := exec.Command("git", "-C", root, "worktree", "list", "--porcelain")
+	proc.HideWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +76,7 @@ func Remove(root, wtPath string) error {
 		return errors.New("repository does not use Git")
 	}
 	cmd := exec.Command("git", "-C", root, "worktree", "remove", "--force", wtPath)
+	proc.HideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git worktree remove failed: %s: %w", strings.TrimSpace(string(out)), err)

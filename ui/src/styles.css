@@ -156,8 +156,13 @@ button { cursor: pointer; user-select: none; }
   height: 100vh;
   background: var(--ds-panel);
   padding: 8px;
-  gap: 8px;
+  gap: 0;
   overflow: hidden;
+}
+
+.app-root.is-resizing,
+.app-root.is-resizing * {
+  user-select: none !important;
 }
 
 .frame {
@@ -170,55 +175,108 @@ button { cursor: pointer; user-select: none; }
   border-radius: var(--radius-xl);
   overflow: hidden;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-  transition: border-color 0.2s ease, width 0.2s var(--ease-out);
+  transition: border-color 0.2s ease;
+}
+
+/* Draggable Splitters (Hex hairline highlight on hover/drag) */
+.splitter {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.splitter-v {
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+}
+
+.splitter-h {
+  height: 8px;
+  width: 100%;
+  cursor: row-resize;
+}
+
+.splitter::after {
+  content: '';
+  border-radius: var(--radius-full);
+  background: transparent;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.splitter-v::after {
+  width: 2px;
+  height: 36px;
+}
+
+.splitter-h::after {
+  height: 2px;
+  width: 36px;
+}
+
+.splitter:hover::after,
+.splitter.is-dragging::after {
+  background: rgba(244, 244, 245, 0.45);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.2);
 }
 
 .frame-sidebar {
-  width: 244px;
+  width: var(--sidebar-w, 244px);
   flex-shrink: 0;
   background: var(--ds-sidebar);
 }
 
 .frame-sidebar.is-collapsed {
-  width: 60px;
+  width: 60px !important;
 }
 
 .frame-chat {
   flex: 1 1 0;
-  min-width: 340px;
+  min-width: 260px;
 }
 
 .frame-side {
-  width: 390px;
+  width: var(--side-w, 390px);
   flex-shrink: 0;
 }
 
-/* Code Mode splits: sidebar | chat (flex 0.9) | editor+terminal (flex 1.25) | explorer (236px) */
+/* Code Mode splits: sidebar | chat (ratio) | editor+terminal | explorer (width) */
+.frame-code-center {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
 .app-root.mode-code .frame-chat {
-  flex: 0.9 1 0;
-  min-width: 310px;
+  flex: var(--chat-ratio, 0.44) 1 0;
+  min-width: 240px;
 }
 
 .frame-editor-stack {
-  flex: 1.25 1 0;
-  min-width: 360px;
+  flex: calc(1 - var(--chat-ratio, 0.44)) 1 0;
+  min-width: 280px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
   min-height: 0;
 }
 
 .frame-editor {
-  flex: 1.55 1 0;
+  flex: var(--editor-ratio, 0.68) 1 0;
+  min-height: 120px;
 }
 
 .frame-terminal-bottom {
-  flex: 0.72 1 0;
-  min-height: 150px;
+  flex: calc(1 - var(--editor-ratio, 0.68)) 1 0;
+  min-height: 100px;
 }
 
 .frame-explorer {
-  width: 236px;
+  width: var(--explorer-w, 236px);
   flex-shrink: 0;
   background: var(--ds-sidebar);
 }

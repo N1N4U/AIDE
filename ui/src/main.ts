@@ -32,6 +32,16 @@ type StatusResp = {
 type ChatMsg = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
 type OpenTab = { path: string; content: string; original: string };
 type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
+type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
+type GlobalSettings = { mode: 'chat' | 'code'; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; layout: LayoutSettings };
+
+const DEFAULT_LAYOUT: LayoutSettings = {
+  sidebar_width: 244,
+  side_width: 390,
+  explorer_width: 236,
+  chat_ratio: 0.44,
+  editor_ratio: 0.68
+};
 
 const icons = {
   panelClose: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/><path d="m16 15-3-3 3-3"/></svg>`,
@@ -48,9 +58,12 @@ const icons = {
 };
 
 const state = {
-  mode: (localStorage.getItem('aide_mode') === 'code' ? 'code' : 'chat') as 'chat' | 'code',
+  mode: 'chat' as 'chat' | 'code',
   sidebarCollapsed: false,
   sideTab: 'terminal' as 'terminal' | 'graph' | 'checkpoints' | 'rules',
+  layout: { ...DEFAULT_LAYOUT } as LayoutSettings,
+  settingsLoaded: false,
+  globalDir: '',
   codespaces: [] as CodespaceEntry[],
   threadsByDir: {} as Record<string, ThreadMeta[]>,
   expandedDirs: new Set<string>(),
@@ -158,10 +171,39 @@ function renderTreeNodes(nodes: TreeNode[], depth = 0): string {
   }).join('');
 }
 
+async function persistSettings() {
+  try {
+    const saved = await call<GlobalSettings>('SaveSettings', {
+      mode: state.mode,
+      sidebar_collapsed: state.sidebarCollapsed,
+      side_tab: state.sideTab,
+      layout: state.layout
+    });
+    if (saved?.layout) state.layout = saved.layout;
+  } catch {
+    // non-fatal
+  }
+}
+
 async function refreshAll() {
   try {
-    const info = await call<{ version: string }>('GetAppInfo');
+    const info = await call<{ version: string; global_dir: string }>('GetAppInfo');
     state.version = info.version;
+    state.globalDir = info.global_dir;
+    if (!state.settingsLoaded) {
+      try {
+        const s = await call<GlobalSettings>('LoadSettings');
+        if (s) {
+          state.mode = s.mode === 'code' ? 'code' : 'chat';
+          state.sidebarCollapsed = !!s.sidebar_collapsed;
+          state.sideTab = s.side_tab || 'terminal';
+          if (s.layout) state.layout = { ...DEFAULT_LAYOUT, ...s.layout };
+        }
+      } catch {
+        // use defaults
+      }
+      state.settingsLoaded = true;
+    }
     state.codespaces = (await call<CodespaceEntry[]>('ListCodespaces')) || [];
     state.providers = (await call<ProviderInfo[]>('DetectProviders')) || [];
     const firstReady = state.providers.find((p) => p.installed);
@@ -202,7 +244,7 @@ async function openFile(relPath: string) {
   if (existing) {
     state.activeFile = relPath;
     state.mode = 'code';
-    localStorage.setItem('aide_mode', 'code');
+    void persistSettings();
     render();
     return;
   }
@@ -211,7 +253,7 @@ async function openFile(relPath: string) {
     state.openTabs.push({ path: relPath, content, original: content });
     state.activeFile = relPath;
     state.mode = 'code';
-    localStorage.setItem('aide_mode', 'code');
+    void persistSettings();
     state.statusText = `Opened ${relPath}`;
   } catch (e) {
     state.statusText = String(e);
@@ -529,6 +571,8 @@ function renderCodeEditorStack(): string {
         `}
       </section>
 
+      <div class="splitter splitter-h" data-resize="editor"></div>
+
       <section class="frame frame-terminal-bottom">
         <div class="frame-head-sm">
           <span>Terminal</span>
@@ -642,6 +686,10 @@ function renderModal(): string {
           <div class="muted" style="font-size:12px">Latest: <b>${esc(state.updateInfo.latest_version)}</b> · ${state.updateInfo.update_available ? 'Update available!' : 'Up to date'}</div>
         ` : `<div class="faint" style="font-size:11.5px">Checks GitHub Releases latest.json with SHA-256 verification.</div>`}
       </div>
+      <div class="ds-tile">
+        <div class="row"><b>Global Settings File</b><span class="spacer"></span><button class="ds-btn ds-btn-sm" id="btn-reset-layout">Reset Layout</button></div>
+        <div class="muted mono" style="font-size:11px;word-break:break-all">${esc(state.globalDir ? `${state.globalDir}\\settings.json` : '%AppData%\\AIDE\\settings.json')}</div>
+      </div>
     `;
   }
 
@@ -678,11 +726,17 @@ function render() {
   const prevScroll = document.getElementById('chat-scroll')?.scrollTop;
   const prevTermScroll = document.getElementById('terminal-out')?.scrollTop;
 
+  const l = state.layout;
+  const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
+
   root.innerHTML = `
-    <div class="app-root mode-${state.mode}">
+    <div class="app-root mode-${state.mode}" id="app-root" style="${styleVars}">
       ${renderSidebar()}
-      ${renderChatPane()}
-      ${state.mode === 'chat' ? renderChatSidePane() : `${renderCodeEditorStack()}${renderExplorer()}`}
+      ${state.sidebarCollapsed ? `<div style="width:8px;flex-shrink:0"></div>` : `<div class="splitter splitter-v" data-resize="sidebar"></div>`}
+      ${state.mode === 'chat'
+        ? `${renderChatPane()}<div class="splitter splitter-v" data-resize="side"></div>${renderChatSidePane()}`
+        : `<div class="frame-code-center" id="code-center">${renderChatPane()}<div class="splitter splitter-v" data-resize="chat"></div>${renderCodeEditorStack()}</div><div class="splitter splitter-v" data-resize="explorer"></div>${renderExplorer()}`
+      }
     </div>
     ${renderModal()}
     ${renderContextMenu()}
@@ -721,10 +775,11 @@ async function sendPrompt() {
 
 function bindEvents(root: HTMLElement) {
   root.querySelector('#btn-brand')?.addEventListener('click', () => {
-    if (state.sidebarCollapsed) { state.sidebarCollapsed = false; render(); }
+    if (state.sidebarCollapsed) { state.sidebarCollapsed = false; void persistSettings(); render(); }
   });
   root.querySelector('#btn-collapse-sidebar')?.addEventListener('click', () => {
     state.sidebarCollapsed = true;
+    void persistSettings();
     render();
   });
   root.querySelector('#sidebar-search')?.addEventListener('input', (e) => {
@@ -741,13 +796,73 @@ function bindEvents(root: HTMLElement) {
   root.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) =>
     el.addEventListener('click', () => {
       state.mode = el.dataset.mode as 'chat' | 'code';
-      localStorage.setItem('aide_mode', state.mode);
+      void persistSettings();
       render();
     })
   );
   root.querySelectorAll<HTMLElement>('[data-side-tab]').forEach((el) =>
-    el.addEventListener('click', () => { state.sideTab = el.dataset.sideTab as typeof state.sideTab; render(); })
+    el.addEventListener('click', () => {
+      state.sideTab = el.dataset.sideTab as typeof state.sideTab;
+      void persistSettings();
+      render();
+    })
   );
+  root.querySelector('#btn-reset-layout')?.addEventListener('click', () => {
+    state.layout = { ...DEFAULT_LAYOUT };
+    void persistSettings();
+    render();
+  });
+
+  // Draggable splitters — live 60fps CSS var updates + persist to settings.json on release
+  root.querySelectorAll<HTMLElement>('[data-resize]').forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const kind = handle.dataset.resize || '';
+      const appRoot = document.getElementById('app-root');
+      if (!appRoot) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startLayout = { ...state.layout };
+      const codeCenterRect = document.getElementById('code-center')?.getBoundingClientRect();
+      const stackRect = root.querySelector('.frame-editor-stack')?.getBoundingClientRect();
+
+      handle.classList.add('is-dragging');
+      appRoot.classList.add('is-resizing');
+      handle.setPointerCapture(e.pointerId);
+
+      const onMove = (mv: PointerEvent) => {
+        const dx = mv.clientX - startX;
+        const dy = mv.clientY - startY;
+        if (kind === 'sidebar') {
+          state.layout.sidebar_width = Math.round(Math.min(480, Math.max(180, startLayout.sidebar_width + dx)));
+          appRoot.style.setProperty('--sidebar-w', `${state.layout.sidebar_width}px`);
+        } else if (kind === 'side') {
+          state.layout.side_width = Math.round(Math.min(760, Math.max(260, startLayout.side_width - dx)));
+          appRoot.style.setProperty('--side-w', `${state.layout.side_width}px`);
+        } else if (kind === 'explorer') {
+          state.layout.explorer_width = Math.round(Math.min(480, Math.max(170, startLayout.explorer_width - dx)));
+          appRoot.style.setProperty('--explorer-w', `${state.layout.explorer_width}px`);
+        } else if (kind === 'chat' && codeCenterRect && codeCenterRect.width > 0) {
+          const next = startLayout.chat_ratio + dx / codeCenterRect.width;
+          state.layout.chat_ratio = Math.round(Math.min(0.7, Math.max(0.2, next)) * 1000) / 1000;
+          appRoot.style.setProperty('--chat-ratio', String(state.layout.chat_ratio));
+        } else if (kind === 'editor' && stackRect && stackRect.height > 0) {
+          const next = startLayout.editor_ratio + dy / stackRect.height;
+          state.layout.editor_ratio = Math.round(Math.min(0.85, Math.max(0.22, next)) * 1000) / 1000;
+          appRoot.style.setProperty('--editor-ratio', String(state.layout.editor_ratio));
+        }
+      };
+      const onUp = () => {
+        handle.classList.remove('is-dragging');
+        appRoot.classList.remove('is-resizing');
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        void persistSettings();
+      };
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+    });
+  });
   root.querySelectorAll<HTMLElement>('[data-settings-tab]').forEach((el) =>
     el.addEventListener('click', () => { state.settingsTab = el.dataset.settingsTab as typeof state.settingsTab; render(); })
   );
