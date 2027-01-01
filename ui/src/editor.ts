@@ -4,6 +4,20 @@ import { json } from '@codemirror/lang-json';
 import { css } from '@codemirror/lang-css';
 import { html } from '@codemirror/lang-html';
 import { markdown } from '@codemirror/lang-markdown';
+import { StreamLanguage } from '@codemirror/language';
+import { cpp, java, csharp } from '@codemirror/legacy-modes/mode/clike';
+import { go } from '@codemirror/legacy-modes/mode/go';
+import { python } from '@codemirror/legacy-modes/mode/python';
+import { rust } from '@codemirror/legacy-modes/mode/rust';
+import { yaml } from '@codemirror/legacy-modes/mode/yaml';
+import { toml } from '@codemirror/legacy-modes/mode/toml';
+import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { standardSQL } from '@codemirror/legacy-modes/mode/sql';
+
+const extraLanguages = {
+  go, py: python, rs: rust, yaml, yml: yaml, toml, sh: shell, bash: shell,
+  sql: standardSQL, c: cpp, cpp, h: cpp, hpp: cpp, java, cs: csharp,
+};
 
 let current: { host: HTMLElement; key: string; view: EditorView } | undefined;
 const workbench = EditorView.theme({
@@ -24,7 +38,11 @@ function language(path: string) {
     case 'css': return css();
     case 'html': return html();
     case 'md': return markdown();
-    default: return [];
+    default: {
+      const parser = extension && Object.hasOwn(extraLanguages, extension)
+        ? extraLanguages[extension as keyof typeof extraLanguages] : undefined;
+      return parser ? StreamLanguage.define(parser) : [];
+    }
   }
 }
 

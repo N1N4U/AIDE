@@ -425,3 +425,13 @@ func (s *Service) LoadSettings() (settings.Settings, error) {
 func (s *Service) SaveSettings(cfg settings.Settings) (settings.Settings, error) {
 	return settings.Save(cfg)
 }
+
+// RemoveCodespace removes the registration and leaves project files on disk.
+func (s *Service) RemoveCodespace(id string) error {
+	registry, err := codespace.OpenRegistry("")
+	if err != nil {
+		return err
+	}
+	defer registry.Close()
+	return registry.Remove(id)
+}

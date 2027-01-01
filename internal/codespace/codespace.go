@@ -250,3 +250,7 @@ func Relocate(newRoot string, reg *Registry) (Meta, error) {
 	}
 	return m, nil
 }
+func (r *Registry) Remove(id string) error {
+	_, err := r.db.Exec("DELETE FROM codespaces WHERE id = ?", id)
+	return err
+}

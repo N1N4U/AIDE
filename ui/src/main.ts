@@ -91,15 +91,12 @@ const state = {
   promptDraft: '',
   promptRunning: false,
   messages: {} as Record<string, ChatMsg[]>,
-  terminalLog: 'AIDE integrated shell ready.\nType any PowerShell command below and press Enter.\n',
-  terminalCmd: '',
-  terminalRunning: false,
   version: '0.2.0',
   statusText: 'Ready',
   modal: null as null | 'codespace' | 'thread' | 'settings',
   settingsTab: 'appearance' as 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updateInfo: null as UpdateResult | null,
-  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean }
+  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean }
 };
 
 function esc(s: string): string {
@@ -190,6 +187,17 @@ async function persistSettings() {
   }
 }
 
+let providerScan: Promise<void> | undefined;
+function loadProviders() {
+  providerScan ??= call<ProviderInfo[]>('DetectProviders').then(providers => {
+    state.providers = providers || [];
+    const ready = state.providers.find(provider => provider.installed);
+    if (ready && !state.providers.some(provider => provider.id === state.selectedProvider && provider.installed)) {
+      state.selectedProvider = ready.id;
+    }
+    render();
+  }).catch(() => { providerScan = undefined; });
+}
 async function refreshAll() {
   try {
     const info = await call<{ version: string; global_dir: string }>('GetAppInfo');
@@ -210,32 +218,32 @@ async function refreshAll() {
       state.settingsLoaded = true;
     }
     state.codespaces = (await call<CodespaceEntry[]>('ListCodespaces')) || [];
-    state.providers = (await call<ProviderInfo[]>('DetectProviders')) || [];
-    const firstReady = state.providers.find((p) => p.installed);
-    if (firstReady && !state.providers.some((p) => p.id === state.selectedProvider && p.installed)) {
-      state.selectedProvider = firstReady.id;
-    }
+    loadProviders();
+    void Promise.all(state.codespaces.map(async cs => {
+      state.threadsByDir[cs.path] = await call<ThreadMeta[]>('ListThreads', cs.path).catch(() => []) || [];
+    })).then(render);
 
-    for (const cs of state.codespaces) {
-      try {
-        state.threadsByDir[cs.path] = (await call<ThreadMeta[]>('ListThreads', cs.path)) || [];
-      } catch {
-        state.threadsByDir[cs.path] = [];
-      }
-    }
     if (!state.activeDir && state.codespaces.length > 0) {
       state.activeDir = state.codespaces[0].path;
       state.expandedDirs.add(state.activeDir);
     }
     if (state.activeDir) {
       state.expandedDirs.add(state.activeDir);
-      state.status = await call<StatusResp>('GetStatus', state.activeDir);
-      state.commits = (await call<CommitRecord[]>('ListCommits', state.activeDir)) || [];
-      state.files = (await call<string[]>('ListFiles', state.activeDir)) || [];
-      state.rulesRaw = await call<string>('ReadCodespaceRulesRaw', state.activeDir);
-      state.roles = (await call<RoleConfig[]>('LoadRoles', state.activeDir)) || [];
+      const dir = state.activeDir;
+      const thread = state.activeThreadId || 'default';
       const key = threadKey();
-      state.messages[key] = await call<ChatMsg[]>('LoadThreadMessages', state.activeDir, state.activeThreadId || 'default') || [];
+      void call<StatusResp>('GetStatus', dir).then(status => {
+        if (state.activeDir === dir) { state.status = status; render(); }
+      }).catch(error => { if (state.activeDir === dir) toast(String(error), 'error'); });
+      const [commits, files, rules, roles, messages] = await Promise.all([
+        call<CommitRecord[]>('ListCommits', dir),
+        call<string[]>('ListFiles', dir), call<string>('ReadCodespaceRulesRaw', dir),
+        call<RoleConfig[]>('LoadRoles', dir), call<ChatMsg[]>('LoadThreadMessages', dir, thread),
+      ]);
+      if (threadKey() !== key) return;
+      Object.assign(state, { commits: commits || [], files: files || [], rulesRaw: rules, roles: roles || [] });
+      state.messages[key] = messages || [];
+
     }
   } catch (e) {
     state.statusText = String(e);
@@ -280,10 +288,7 @@ function renderSidebar(): string {
   return `
     <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
       <div class="frame-header">
-        <button class="brand-btn" id="btn-brand" title="${c ? 'Expand sidebar' : 'AIDE'}">
-          <img src="./logo.svg" alt="AIDE" class="brand-logo" />
-          ${c ? '' : `<span class="brand-title">AIDE</span>`}
-        </button>
+        <span class="spacer"></span>
         ${c ? '' : `<button class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar">${icons.panelClose}</button>`}
       </div>
 
@@ -446,14 +451,28 @@ function renderChatPane(): string {
   `;
 }
 
+const terminals = new Map<string, { selected: number; next: number; sessions: { id: number; log: string; running: boolean; draft: string }[] }>();
+function terminalGroup() {
+  let group = terminals.get(state.activeDir);
+  if (!group) {
+    const session = { id: 1, log: "", running: false, draft: "" };
+    group = { selected: session.id, next: 2, sessions: [session] };
+    terminals.set(state.activeDir, group);
+  }
+  return group;
+}
 function renderTerminalInner(): string {
+  const group = terminalGroup();
+  const session = group.sessions.find(item => item.id === group.selected)!;
   return `
     <div class="terminal-wrap">
-      <div class="terminal-out" id="terminal-out">${esc(state.terminalLog)}</div>
+      <div class="terminal-tabs">${group.sessions.map(item => `<button class="tab-btn ${item.id === group.selected ? 'is-active' : ''}" data-terminal="${item.id}">Terminal ${item.id}</button>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
+      <div class="terminal-out" id="terminal-out">${esc(session.log)}</div>
       <form class="terminal-prompt" id="terminal-form">
         <span class="muted">›</span>
-        <input id="terminal-input" value="${esc(state.terminalCmd)}" placeholder="${state.activeDir ? 'Run command in codespace…' : 'Open a codespace first'}" ${state.terminalRunning ? 'disabled' : ''} />
-        ${state.terminalRunning ? '<span class="ds-badge ds-badge-amber pulsing">running</span>' : ''}
+        <input id="terminal-input" value="${esc(session.draft)}" placeholder="${state.activeDir ? 'Run command in codespace…' : 'Open a codespace first'}" ${session.running ? 'disabled' : ''} />
+        ${session.running ? '<span class="ds-badge ds-badge-amber pulsing">running</span>' : ''}
+        <button class="ds-btn ds-btn-sm" type="submit" ${session.running || !state.activeDir ? 'disabled' : ''}>Run</button>
       </form>
     </div>
   `;
@@ -672,11 +691,11 @@ function renderModal(): string {
     `;
   } else if (state.settingsTab === 'plugins') {
     sBody = `
-      <div class="ds-tile">
-        <div class="row"><b>Plugin SDK</b><span class="ds-badge ds-badge-amber">Phase 3 Preview</span></div>
-        <div class="muted" style="font-size:12px">Custom plugins will layer UI tiles, context extractors, and slash commands over MCP + <code>aide-plugin.json</code> manifests.</div>
-      </div>
-      <div class="ds-tile row"><b>MCP Server (stdio)</b><span class="spacer"></span><span class="ds-badge ds-badge-green">Ready (aide-cli mcp)</span></div>
+      <div class="ds-tile"><b>AIDE integrations</b><p class="muted">Connect external agents to project context through MCP.</p></div>
+      <input class="ds-input" id="plugin-search" placeholder="Search integrations" aria-label="Search integrations" />
+      <div class="plugin-filters"><button class="tab-btn is-active" data-plugin-filter="available">Available</button><button class="tab-btn" data-plugin-filter="installed">Installed</button></div>
+      <div class="plugin-grid"><article class="ds-tile" id="plugin-mcp"><b>MCP Server</b><p class="muted">Expose AIDE context, rules, and lean search over stdio.</p><code>aide-cli mcp</code></article></div>
+      <p class="muted" id="plugin-empty" hidden>No matching installed extensions.</p>
     `;
   } else {
     sBody = `
@@ -703,13 +722,12 @@ function renderModal(): string {
   return `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-card settings-card">
-        <div class="frame-header"><span class="crumb-current">Settings</span><button class="icon-btn" id="btn-close-modal">${icons.close}</button></div>
         <div class="settings-grid"><nav class="settings-nav" aria-label="Settings sections">
           ${(['appearance', 'providers', 'rules', 'plugins', 'updates'] as const).map((t) => `
             <button class="tab-btn ${state.settingsTab === t ? 'is-active' : ''}" data-settings-tab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>
           `).join('')}
         </nav>
-        <div class="pane-body">${sBody}</div></div>
+        <section class="settings-content"><div class="frame-header"><span class="crumb-section">Settings /</span><span class="crumb-current">${state.settingsTab[0].toUpperCase() + state.settingsTab.slice(1)}</span><span class="spacer"></span><button class="icon-btn" id="btn-close-modal" aria-label="Close settings">${icons.close}</button></div><div class="pane-body">${sBody}</div></section></div>
       </div>
     </div>
   `;
@@ -718,6 +736,7 @@ function renderModal(): string {
 function renderContextMenu(): string {
   const m = state.ctxMenu;
   if (!m) return '';
+  if (m.codespace) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="remove-codespace">Remove from AIDE</button></div>`;
   return `
     <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
       ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File…</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
@@ -751,10 +770,10 @@ function render() {
   const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
 
   const markup = `
-    <header class="titlebar"><div class="titlebar-space"><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.status?.codespace.name || "Open Folder")}</button><div class="titlebar-actions">          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+    <header class="titlebar"><div class="titlebar-space"><button id="btn-brand" class="brand-btn" aria-label="Expand sidebar"><img src="./logo.svg" alt="" class="brand-logo" /><span class="brand-title">AIDE</span></button><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.codespaces.find(entry => entry.path === state.activeDir)?.name || "Open Folder")}</button><div class="titlebar-actions">          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
             <button class="mode-btn ${state.mode === 'chat' ? 'is-active' : ''}" data-mode="chat">Chat</button>
             <button class="mode-btn ${state.mode === 'code' ? 'is-active' : ''}" data-mode="code">Code</button>
-          </div><button data-window="minimize" aria-label="Minimize">?</button><button data-window="maximize" aria-label="Toggle maximize">?</button><button data-window="close" aria-label="Close">?</button></div></header>
+          </div><button data-window="minimize" aria-label="Minimize"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 8h10"/></svg></button><button data-window="maximize" aria-label="Toggle maximize"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button><button data-window="close" aria-label="Close"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button></div></header>
     <div class="app-root mode-${state.mode}" id="app-root" style="${styleVars}">
       ${renderSidebar()}
       ${state.sidebarCollapsed ? `<div style="width:8px;flex-shrink:0"></div>` : `<div class="splitter splitter-v" data-resize="sidebar"></div>`}
@@ -852,6 +871,28 @@ async function sendPrompt() {
 }
 
 function bindEvents(root: HTMLElement) {
+  const pluginSearch = root.querySelector<HTMLInputElement>('#plugin-search');
+  const pluginCard = root.querySelector<HTMLElement>('#plugin-mcp');
+  const pluginEmpty = root.querySelector<HTMLElement>('#plugin-empty');
+  if (pluginSearch && pluginCard && pluginEmpty) {
+    let filter = 'available';
+    const update = () => {
+      pluginCard.hidden = filter !== 'available' || !pluginCard.textContent!.toLowerCase().includes(pluginSearch.value.trim().toLowerCase());
+      pluginEmpty.hidden = !pluginCard.hidden;
+    };
+    pluginSearch.addEventListener('input', update, { signal: bindings?.signal });
+    root.querySelectorAll<HTMLButtonElement>('[data-plugin-filter]').forEach(button => button.addEventListener('click', () => {
+      filter = button.dataset.pluginFilter!;
+      root.querySelectorAll('[data-plugin-filter]').forEach(item => item.classList.toggle('is-active', item === button));
+      update();
+    }, { signal: bindings?.signal }));
+  }
+  root.querySelectorAll<HTMLElement>('[data-select-cs]').forEach(row => row.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    state.ctxMenu = { x: Math.min(event.clientX, window.innerWidth - 210), y: Math.min(event.clientY, window.innerHeight - 60), path: row.dataset.selectCs!, isDir: false, codespace: true };
+    render();
+  }, { signal: bindings?.signal }));
+
   root.querySelector('#btn-brand')?.addEventListener('click', () => {
     if (state.sidebarCollapsed) { state.sidebarCollapsed = false; void persistSettings(); render(); }
   }, { signal: bindings?.signal });
@@ -1112,29 +1153,52 @@ function bindEvents(root: HTMLElement) {
     }, { signal: bindings?.signal })
   );
 
-  // Terminal
-  root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
-    state.terminalLog = '';
-    render();
-  }, { signal: bindings?.signal });
-  root.querySelector('#terminal-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const input = document.getElementById('terminal-input') as HTMLInputElement;
-    const cmd = input.value.trim();
-    if (!cmd || !state.activeDir) return;
-    state.terminalCmd = '';
-    state.terminalRunning = true;
-    state.terminalLog += `\n› ${cmd}\n`;
+  root.querySelector('#terminal-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const dir = state.activeDir;
+    const group = terminalGroup();
+    const session = group.sessions.find(item => item.id === group.selected)!;
+    const cmd = session.draft.trim();
+    if (!dir || !cmd || session.running) return;
+    session.draft = '';
+    session.running = true;
+    session.log += '\n> ' + cmd + '\n';
     render();
     try {
-      const res = await call<ShellResult>('RunShellCommand', state.activeDir, cmd);
-      state.terminalLog += res.output || '';
-      if (res.fts_ref) state.terminalLog += `\n[lean FTS5 indexed: ${res.fts_ref}]\n`;
-      if (res.exit_code !== 0) state.terminalLog += `[exit ${res.exit_code}]\n`;
-    } catch (err) {
-      state.terminalLog += `error: ${err}\n`;
+      const result = await call<ShellResult>('RunShellCommand', dir, cmd);
+      session.log += result.output || '';
+      if (result.exit_code !== 0) session.log += '\n[exit ' + result.exit_code + ']\n';
+    } catch (error) {
+      session.log += String(error) + '\n';
+    } finally {
+      session.running = false;
+      render();
+      if (state.activeDir === dir && group.selected === session.id) {
+        const output = document.getElementById('terminal-out');
+        if (output) output.scrollTop = output.scrollHeight;
+        document.getElementById('terminal-input')?.focus();
+      }
     }
-    state.terminalRunning = false;
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#terminal-input')?.addEventListener('input', event => {
+    const group = terminalGroup();
+    group.sessions.find(item => item.id === group.selected)!.draft = (event.currentTarget as HTMLInputElement).value;
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-terminal]').forEach(button => button.addEventListener('click', () => {
+    terminalGroup().selected = Number(button.dataset.terminal);
+    render();
+  }, { signal: bindings?.signal }));
+  root.querySelector('#add-terminal')?.addEventListener('click', () => {
+    const group = terminalGroup();
+    const id = group.next++;
+    group.sessions.push({ id, log: '', running: false, draft: '' });
+    group.selected = id;
+    render();
+    document.getElementById('terminal-input')?.focus();
+  }, { signal: bindings?.signal });
+  root.querySelector('#btn-clear-term')?.addEventListener('click', () => {
+    const group = terminalGroup();
+    group.sessions.find(item => item.id === group.selected)!.log = '';
     render();
   }, { signal: bindings?.signal });
 
@@ -1197,6 +1261,22 @@ function bindEvents(root: HTMLElement) {
           state.promptDraft = `${state.promptDraft ? state.promptDraft + ' ' : ''}@${target.path} `;
         }
         if (act === 'copypath') await navigator.clipboard?.writeText(target.path);
+        if (act === 'remove-codespace') {
+          const entry = state.codespaces.find(item => item.path === target.path);
+          if (entry) {
+            try {
+              await call('RemoveCodespace', entry.id);
+              if (state.activeDir === entry.path) {
+                state.activeDir = '';
+                state.activeThreadId = '';
+                state.status = null;
+                state.files = [];
+              }
+              await refreshAll();
+              toast('Codespace removed from AIDE');
+            } catch (error) { toast(String(error), 'error'); }
+          }
+        }
         if (act === 'refresh') await refreshAll();
         if (act === 'newfile') {
           const name = window.prompt(`New file inside ${target.path}/`);
@@ -1218,9 +1298,13 @@ async function openFolder() {
     const result = await (await fetch('/desktop/folder', { method: 'POST' })).json();
     if (!result.ok) throw new Error(result.error);
     if (!result.data) return;
-    await call('InitCodespace', result.data, '');
+    const meta = await call<{id: string; name: string}>('InitCodespace', result.data, '');
+    state.codespaces = [{ ...meta, path: result.data, updated_at: "" }, ...state.codespaces.filter(entry => entry.id !== meta.id)];
+    state.status = null;
+    state.files = [];
     state.activeDir = result.data;
     state.activeThreadId = '';
+    render();
     await refreshAll();
   } catch (error) {
     toast(String(error), 'error');
