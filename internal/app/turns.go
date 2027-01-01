@@ -93,7 +93,7 @@ func (s *Service) LoadThreadMessages(dir, thread string) ([]ChatMessage, error) 
 	return messages, nil
 }
 
-func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt string) (ThreadTurn, error) {
+func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effort string) (ThreadTurn, error) {
 	if !turnLock.TryLock() {
 		return ThreadTurn{}, errors.New("another provider turn is running")
 	}
@@ -181,7 +181,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt string) (Thr
 			active.text.WriteString(event.Text)
 			active.mu.Unlock()
 		}
-	})
+	}, model, effort)
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()

@@ -1,3 +1,5 @@
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import morphdom from 'morphdom';
 import { enhanceSelects, toast, installOverlayKeys } from './shared/ui';
 import { appearanceMarkup, applyTheme, bindAppearance } from './shared/theme';
@@ -35,7 +37,7 @@ type StatusResp = {
 };
 
 type ChatMsg = { id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
-type OpenTab = { path: string; content: string; original: string };
+type OpenTab = { untitled?: boolean; path: string; content: string; original: string };
 type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
 type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
 type GlobalSettings = { mode: 'chat' | 'code'; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; layout: LayoutSettings };
@@ -94,7 +96,7 @@ const state = {
   version: '0.2.0',
   statusText: 'Ready',
   modal: null as null | 'codespace' | 'thread' | 'settings',
-  settingsTab: 'appearance' as 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
+  settingsTab: 'general' as 'general' | 'about' | 'environments' | 'console' | 'notifications' | 'keybindings' | 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updateInfo: null as UpdateResult | null,
   ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean }
 };
@@ -288,7 +290,7 @@ function renderSidebar(): string {
   return `
     <aside class="frame frame-sidebar ${c ? 'is-collapsed' : ''}">
       <div class="frame-header">
-        <span class="spacer"></span>
+        <span class="crumb-current">${c ? "" : "Codespaces"}</span>
         ${c ? '' : `<button class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar">${icons.panelClose}</button>`}
       </div>
 
@@ -370,6 +372,9 @@ function renderSidebar(): string {
   `;
 }
 
+const providerModels: Record<string, string> = {};
+let inspectedProvider = "";
+let codexEffort = '';
 function renderChatPane(): string {
   const drift = state.status?.drift;
   const changed = (drift?.added?.length || 0) + (drift?.modified?.length || 0) + (drift?.deleted?.length || 0);
@@ -424,7 +429,7 @@ function renderChatPane(): string {
               <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
               <span>${esc(m.time)}</span>
             </div>
-            <div class="msg-bubble">${esc(m.text)}</div>
+            <div class="msg-bubble markdown">${renderMarkdown(m.text)}</div>
           </div>
         `).join('')}
         ${activeTurn?.key === threadKey() ? `<div class="msg msg-ai"><div class="msg-head">Running</div><div class="msg-bubble" id="turn-progress">${esc(activeTurn.text)}</div></div>` : ''}
@@ -437,6 +442,8 @@ function renderChatPane(): string {
             <select class="composer-select" id="composer-provider" title="Official local CLI (BYOS)">
               ${state.providers.map((p) => `<option value="${esc(p.id)}" ${p.id === state.selectedProvider ? 'selected' : ''}>${esc(p.name)}${p.installed ? '' : ' (missing)'}</option>`).join('')}
             </select>
+            ${['codex', 'opencode'].includes(state.selectedProvider) ? `<input id="provider-model" class="ds-input" placeholder="Default model" aria-label="Model ID" value="${esc(providerModels[state.selectedProvider] || '')}">` : ''}
+            ${state.selectedProvider === 'codex' ? `<select id="provider-effort" class="composer-select" title="Reasoning effort">${['', 'low', 'medium', 'high', 'xhigh'].map(value => `<option value="${value}" ${value === codexEffort ? 'selected' : ''}>${value || 'Default reasoning'}</option>`).join('')}</select>` : ''}
             <select class="composer-select" id="composer-role" title="Agent role preset">
               ${(state.roles.length ? state.roles : [{ role: 'coder', provider: 'codex' }]).map((r) => `<option value="${esc(r.role)}" ${r.role === state.selectedRole ? 'selected' : ''}>${esc(r.role)}</option>`).join('')}
             </select>
@@ -461,18 +468,21 @@ function terminalGroup() {
   }
   return group;
 }
+function renderMarkdown(input: string) {
+  const clean = input.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  return DOMPurify.sanitize(marked.parse(clean, { async: false }), { FORBID_TAGS: ['img', 'style', 'form', 'input'] });
+}
 function renderTerminalInner(): string {
   const group = terminalGroup();
   const session = group.sessions.find(item => item.id === group.selected)!;
   return `
     <div class="terminal-wrap">
-      <div class="terminal-tabs">${group.sessions.map(item => `<button class="tab-btn ${item.id === group.selected ? 'is-active' : ''}" data-terminal="${item.id}">Terminal ${item.id}</button>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
+      <div class="terminal-tabs">${group.sessions.map(item => `<button class="tab-btn ${item.id === group.selected ? 'is-active' : ''}" data-terminal="${item.id}">Terminal ${item.id}</button><button class="icon-btn terminal-close" data-close-terminal="${item.id}" aria-label="Close Terminal ${item.id}" ${item.running ? "disabled" : ""}>${icons.close}</button>`).join('')}<button class="icon-btn" id="add-terminal" aria-label="New terminal">+</button></div>
       <div class="terminal-out" id="terminal-out">${esc(session.log)}</div>
       <form class="terminal-prompt" id="terminal-form">
         <span class="muted">›</span>
         <input id="terminal-input" value="${esc(session.draft)}" placeholder="${state.activeDir ? 'Run command in codespace…' : 'Open a codespace first'}" ${session.running ? 'disabled' : ''} />
         ${session.running ? '<span class="ds-badge ds-badge-amber pulsing">running</span>' : ''}
-        <button class="ds-btn ds-btn-sm" type="submit" ${session.running || !state.activeDir ? 'disabled' : ''}>Run</button>
       </form>
     </div>
   `;
@@ -585,7 +595,7 @@ function renderCodeEditorStack(): string {
           </div>
         ` : `
           <div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--ds-text-faint);background:var(--theme-bg-base)">
-            No file open
+            <button class="ds-btn" id="new-untitled">Double-click to start a Markdown file</button>
           </div>
         `}
       </section>
@@ -609,7 +619,6 @@ function renderExplorer(): string {
     <aside class="frame frame-explorer">
       <div class="frame-head-sm">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(state.status?.codespace.name || 'Explorer')}</span>
-        <button class="icon-btn sm" id="btn-refresh-files" title="Refresh files">↻</button>
       </div>
       <div style="padding:8px 8px 4px">
         <input class="ds-input" id="file-search" value="${esc(state.fileQuery)}" placeholder="Search files" style="height:28px;font-size:12px" />
@@ -664,23 +673,14 @@ function renderModal(): string {
   // Settings modal (Providers, Rules, Plugins preview, Updates)
   let sBody = '';
   if (state.settingsTab === 'providers') {
-    sBody = `
-      <div class="group-label" style="padding-left:0">Detected Local CLIs (BYOS)</div>
-      ${state.providers.map((p) => `
-        <div class="ds-tile row">
-          <b>${esc(p.name)}</b><span class="faint mono" style="font-size:11px">${esc(p.binary)}</span>
-          <span class="spacer"></span>
-          <span class="ds-badge ${p.installed ? 'ds-badge-green' : 'ds-badge-red'}">${p.installed ? esc(p.version || 'ready') : 'missing'}</span>
-        </div>
-      `).join('')}
-      <div class="group-label" style="padding-left:0;margin-top:8px">Role Routing Presets</div>
-      ${state.roles.map((r) => `
-        <div class="ds-tile row">
-          <b>${esc(r.role)}</b><span class="ds-badge">${esc(r.provider)} · ${esc(r.model || 'default')}</span>
-          <span class="spacer"></span><span class="muted" style="font-size:11.5px">${esc(r.notes || '')}</span>
-        </div>
-      `).join('')}
-    `;
+    const selected = state.providers.find(provider => provider.id === inspectedProvider)
+      || state.providers.find(provider => provider.id === state.selectedProvider) || state.providers[0];
+    sBody = `<h3>Providers on this device</h3>
+      <div class="provider-settings">
+        <nav aria-label="Provider list">${state.providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Detected' : 'Missing'}</small></button>`).join('')}</nav>
+        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code></div><p class="muted">Sign in using the provider's own CLI.</p>` : 'Detecting local runtimes.'}</section>
+      </div>
+      <p class="muted">Antigravity uses ACP. AIDE currently supports one-shot CLI turns.</p>`;
   } else if (state.settingsTab === 'rules') {
     sBody = `
       <div class="ds-tile">
@@ -718,12 +718,26 @@ function renderModal(): string {
     `;
   }
 
+  if (state.settingsTab === 'general') {
+    sBody = `<h3>Workspace layout</h3><div class="ds-tile"><label class="row">Default view <span class="spacer"></span><select class="composer-select" id="default-view"><option value="chat">Chat</option><option value="code" ${state.mode === 'code' ? 'selected' : ''}>Code</option></select></label></div>
+      <h3>Local settings</h3><div class="ds-tile"><div class="row"><b>Global Settings File</b><span class="spacer"></span><button id="general-reset-layout" class="ds-btn">Reset Layout</button></div><code>${esc(state.globalDir)}&#92;settings.json</code></div>`;
+  } else if (state.settingsTab === 'about') {
+    sBody = `<h3>App</h3><div class="ds-tile"><b>AIDE</b><p>${esc(state.version)}</p><p class="muted">GPL-3.0</p></div>`;
+  } else if (state.settingsTab === 'environments') {
+    sBody = `<h3>Local environment</h3><div class="ds-tile"><b>${esc(profileName)}</b><p class="muted">Providers run on this device.</p></div>`;
+  } else if (state.settingsTab === 'console') {
+    sBody = `<h3>Current app status</h3><pre class="code-block">${esc(state.statusText || 'Ready')}</pre>`;
+  } else if (state.settingsTab === 'notifications') {
+    sBody = `<h3>Chat</h3><label class="ds-tile row">Notify when an agent replies <input type="checkbox" id="notify-reply" ${localStorage.getItem('aide.notify') === 'on' ? 'checked' : ''}></label>`;
+  } else if (state.settingsTab === 'keybindings') {
+    sBody = '<h3>Chat and navigation</h3><div class="ds-tile">Send prompt <kbd>Ctrl + Enter</kbd></div><div class="ds-tile">Close overlay <kbd>Esc</kbd></div>';
+  }
   if (state.settingsTab === "appearance") sBody = appearanceMarkup();
   return `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-card settings-card">
         <div class="settings-grid"><nav class="settings-nav" aria-label="Settings sections">
-          ${(['appearance', 'providers', 'rules', 'plugins', 'updates'] as const).map((t) => `
+          ${(['general', 'appearance', 'keybindings', 'providers', 'rules', 'plugins', 'environments', 'notifications', 'console', 'updates', 'about'] as const).map((t) => `
             <button class="tab-btn ${state.settingsTab === t ? 'is-active' : ''}" data-settings-tab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>
           `).join('')}
         </nav>
@@ -854,9 +868,10 @@ async function sendPrompt() {
     }
   }, 350);
   try {
-    const result = await call<{ messages: ChatMsg[]; warning?: string }>('RunThreadTurn', turn.dir, thread, state.selectedProvider, state.selectedRole, text);
+    const result = await call<{ messages: ChatMsg[]; warning?: string }>('RunThreadTurn', turn.dir, thread, state.selectedProvider, state.selectedRole, text, providerModels[state.selectedProvider] || '', state.selectedProvider === 'codex' ? codexEffort : '');
     state.messages[key] = result.messages;
     state.statusText = result.warning || 'Turn complete';
+    if (localStorage.getItem('aide.notify') === 'on') toast('Agent reply received');
     if (result.warning) toast(result.warning, 'error');
   } catch (error) {
     state.statusText = String(error);
@@ -871,6 +886,10 @@ async function sendPrompt() {
 }
 
 function bindEvents(root: HTMLElement) {
+  root.querySelectorAll<HTMLButtonElement>('[data-inspect-provider]').forEach(button => button.addEventListener('click', () => {
+    inspectedProvider = button.dataset.inspectProvider || '';
+    render();
+  }, { signal: bindings?.signal }));
   const pluginSearch = root.querySelector<HTMLInputElement>('#plugin-search');
   const pluginCard = root.querySelector<HTMLElement>('#plugin-mcp');
   const pluginEmpty = root.querySelector<HTMLElement>('#plugin-empty');
@@ -926,7 +945,13 @@ function bindEvents(root: HTMLElement) {
       render();
     }, { signal: bindings?.signal })
   );
-  root.querySelector('#btn-reset-layout')?.addEventListener('click', () => {
+  root.querySelector('#notify-reply')?.addEventListener('change', event => localStorage.setItem('aide.notify', (event.currentTarget as HTMLInputElement).checked ? 'on' : 'off'), { signal: bindings?.signal });
+  root.querySelector('#default-view')?.addEventListener('change', event => {
+    state.mode = (event.currentTarget as HTMLSelectElement).value === 'code' ? 'code' : 'chat';
+    void persistSettings();
+    render();
+  }, { signal: bindings?.signal });
+  (root.querySelector('#general-reset-layout') || root.querySelector('#btn-reset-layout'))?.addEventListener('click', () => {
     state.layout = { ...DEFAULT_LAYOUT };
     void persistSettings();
     render();
@@ -1129,8 +1154,11 @@ function bindEvents(root: HTMLElement) {
   composer?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendPrompt(); }
   }, { signal: bindings?.signal });
+  root.querySelector('#provider-model')?.addEventListener('input', event => { providerModels[state.selectedProvider] = (event.currentTarget as HTMLInputElement).value; }, { signal: bindings?.signal });
+  root.querySelector('#provider-effort')?.addEventListener('change', event => { codexEffort = (event.currentTarget as HTMLSelectElement).value; }, { signal: bindings?.signal });
   root.querySelector('#composer-provider')?.addEventListener('change', (e) => {
     state.selectedProvider = (e.target as HTMLSelectElement).value;
+    render();
   }, { signal: bindings?.signal });
   root.querySelector('#composer-role')?.addEventListener('change', (e) => {
     state.selectedRole = (e.target as HTMLSelectElement).value;
@@ -1161,6 +1189,12 @@ function bindEvents(root: HTMLElement) {
     const cmd = session.draft.trim();
     if (!dir || !cmd || session.running) return;
     session.draft = '';
+    if (/^(clear|cls|clear-host)$/i.test(cmd)) {
+      session.log = '';
+      render();
+      document.getElementById('terminal-input')?.focus();
+      return;
+    }
     session.running = true;
     session.log += '\n> ' + cmd + '\n';
     render();
@@ -1188,6 +1222,14 @@ function bindEvents(root: HTMLElement) {
     terminalGroup().selected = Number(button.dataset.terminal);
     render();
   }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-close-terminal]').forEach(button => button.addEventListener('click', () => {
+    const group = terminalGroup();
+    const id = Number(button.dataset.closeTerminal);
+    group.sessions = group.sessions.filter(session => session.id !== id || session.running);
+    if (!group.sessions.length) group.sessions.push({ id: group.next++, log: '', running: false, draft: '' });
+    if (!group.sessions.some(session => session.id === group.selected)) group.selected = group.sessions[0].id;
+    render();
+  }, { signal: bindings?.signal }));
   root.querySelector('#add-terminal')?.addEventListener('click', () => {
     const group = terminalGroup();
     const id = group.next++;
@@ -1203,7 +1245,6 @@ function bindEvents(root: HTMLElement) {
   }, { signal: bindings?.signal });
 
   // File Explorer & Code Editor
-  root.querySelector('#btn-refresh-files')?.addEventListener('click', () => void refreshAll(), { signal: bindings?.signal });
   root.querySelectorAll<HTMLElement>('[data-folder]').forEach((el) =>
     el.addEventListener('click', () => {
       const fp = el.dataset.folder || '';
@@ -1230,11 +1271,26 @@ function bindEvents(root: HTMLElement) {
       render();
     }, { signal: bindings?.signal })
   );
+  root.querySelector('#new-untitled')?.parentElement?.addEventListener('dblclick', () => {
+    if (!state.activeDir) return;
+    let name = 'Untitled.md';
+    for (let index = 2; state.openTabs.some(tab => tab.path === name); index++) name = 'Untitled-' + index + '.md';
+    state.openTabs.push({ path: name, content: '', original: '', untitled: true });
+    state.activeFile = name;
+    render();
+  }, { signal: bindings?.signal });
   root.querySelector('#btn-save-active-file')?.addEventListener('click', async () => {
     const tab = state.openTabs.find((t) => t.path === state.activeFile);
     if (!tab) return;
-    await call('WriteFile', state.activeDir, tab.path, tab.content);
-    tab.original = tab.content;
+    const path = tab.untitled ? window.prompt('Save Markdown file as', tab.path)?.trim() : tab.path;
+    if (!path) return;
+    const content = tab.content;
+    try {
+      if (tab.untitled) await call('CreateEmptyFile', state.activeDir, path);
+      await call('WriteFile', state.activeDir, path, content);
+    } catch (error) { toast(String(error), 'error'); return; }
+    if (tab.untitled) { tab.untitled = false; tab.path = path; state.activeFile = path; }
+    tab.original = content;
     state.statusText = `Saved ${tab.path}`;
     await refreshAll();
   }, { signal: bindings?.signal });
@@ -1326,3 +1382,13 @@ void fetch('/desktop/profile', { method: 'POST' })
       render();
     }
   }).catch(() => {});
+
+window.setInterval(async () => {
+  if (!state.activeDir || state.mode !== 'code' || document.hidden) return;
+  const dir = state.activeDir;
+  const files = await call<string[]>('ListFiles', dir).catch(() => null);
+  if (state.activeDir === dir && files && JSON.stringify(files) !== JSON.stringify(state.files)) {
+    state.files = files;
+    render();
+  }
+}, 1800);

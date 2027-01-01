@@ -2,7 +2,9 @@ package providers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -88,7 +90,7 @@ func BuildArgs(providerID, prompt string) ([]string, error) {
 }
 
 // RunPrompt spawns the official unmodified CLI binary inside workDir and emits canonical events.
-func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, onEvent func(CanonicalEvent)) (string, error) {
+func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, onEvent func(CanonicalEvent), selection ...string) (string, error) {
 	var binary string
 	for _, p := range KnownProviders {
 		if p.ID == providerID {
@@ -106,6 +108,35 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	args, err := BuildArgs(providerID, prompt)
 	if err != nil {
 		return "", err
+	}
+	model, effort := "", ""
+	if len(selection) > 0 {
+		model = strings.TrimSpace(selection[0])
+	}
+	if len(selection) > 1 {
+		effort = selection[1]
+	}
+	switch providerID {
+	case "codex":
+		args = []string{"exec", "--json"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			switch effort {
+			case "low", "medium", "high", "xhigh":
+				args = append(args, "--config", "model_reasoning_effort="+fmt.Sprintf("%q", effort))
+			default:
+				return "", fmt.Errorf("unsupported Codex reasoning effort %q", effort)
+			}
+		}
+		args = append(args, "--", prompt)
+	case "opencode":
+		args = []string{"run", "--format", "json"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		args = append(args, "--", prompt)
 	}
 
 	emit := func(typ, text string) {
@@ -128,7 +159,8 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	if err != nil {
 		return "", err
 	}
-	cmd.Stderr = cmd.Stdout
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -138,15 +170,52 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := sc.Text() + "\n"
+		if providerID == "codex" || providerID == "opencode" {
+			line = assistantEvent(providerID, sc.Bytes())
+			if line == "" {
+				continue
+			}
+		}
 		full.WriteString(line)
 		emit("text_delta", line)
 	}
+	scanErr := sc.Err()
+	if scanErr != nil {
+		_ = cmd.Process.Kill()
+	}
 	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return full.String(), scanErr
+	}
 	if waitErr != nil {
 		emit("error", waitErr.Error())
 		emit("turn_completed", "error")
+		if detail := strings.TrimSpace(diagnostics.String()); detail != "" {
+			if len(detail) > 2000 {
+				detail = detail[len(detail)-2000:]
+			}
+			return full.String(), fmt.Errorf("%w: %s", waitErr, detail)
+		}
 		return full.String(), waitErr
 	}
 	emit("turn_completed", "ok")
 	return full.String(), nil
+}
+
+func assistantEvent(provider string, data []byte) string {
+	var event struct {
+		Type string
+		Item struct{ Type, Text string }
+		Part struct{ Type, Text string }
+	}
+	if json.Unmarshal(data, &event) != nil {
+		return ""
+	}
+	if provider == "codex" && event.Type == "item.completed" && event.Item.Type == "agent_message" {
+		return event.Item.Text + "\n"
+	}
+	if provider == "opencode" && event.Type == "text" && event.Part.Type == "text" {
+		return event.Part.Text + "\n"
+	}
+	return ""
 }

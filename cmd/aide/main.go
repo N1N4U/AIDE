@@ -47,11 +47,12 @@ func main() {
 	})
 
 	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Frameless: true,
-		Title:     "AIDE",
-		Width:     1440,
-		Height:    880,
-		URL:       "/",
+		Frameless:  true,
+		StartState: application.WindowStateMaximised,
+		Title:      "AIDE",
+		Width:      1440,
+		Height:     880,
+		URL:        "/",
 	})
 	mux.HandleFunc("/desktop/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
