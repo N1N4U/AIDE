@@ -39,7 +39,7 @@ UsePreviousTasks=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "addpath"; Description: "Add AIDE to user PATH"; Flags: checked
+Name: "addpath"; Description: "Add AIDE to user PATH"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
