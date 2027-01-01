@@ -225,7 +225,7 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    RegDeleteValue(HKCU, StartupKey, 'AIDE');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'AIDE');
     Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM aide.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if not UninstallSilent then
     begin
