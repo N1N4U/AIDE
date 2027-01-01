@@ -65,13 +65,10 @@ Type: files; Name: "{autodesktop}\AIDE.lnk"
 Filename: "{app}\{#AppExeName}"; Flags: nowait skipifnotsilent; Check: CanLaunchAIDE
 
 [Code]
-const
-  StartupKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-
 var
   InstallSucceeded: Boolean;
   DownloadPage: TDownloadWizardPage;
-  DesktopOption, StartupOption, LaunchOption: TNewCheckBox;
+  DesktopOption, LaunchOption: TNewCheckBox;
 
 function CanLaunchAIDE(): Boolean;
 begin
@@ -97,9 +94,7 @@ begin
 
   DesktopOption := AddFinishOption('Create a desktop shortcut', 0,
     FileExists(ExpandConstant('{autodesktop}\AIDE.lnk')));
-  StartupOption := AddFinishOption('Start AIDE automatically when signing in to Windows', 1,
-    RegValueExists(HKCU, StartupKey, 'AIDE'));
-  LaunchOption := AddFinishOption('Open AIDE', 2, True);
+  LaunchOption := AddFinishOption('Open AIDE', 1, True);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -119,14 +114,6 @@ begin
       ExpandConstant('{app}\icon.ico'), 0, SW_SHOWNORMAL)
   else if FileExists(ShortcutPath) then
     DeleteFile(ShortcutPath);
-
-  if StartupOption.Checked then
-  begin
-    if not RegWriteStringValue(HKCU, StartupKey, 'AIDE', '"' + ExePath + '"') then
-      MsgBox('Could not enable AIDE startup at sign-in.', mbError, MB_OK);
-  end
-  else
-    RegDeleteValue(HKCU, StartupKey, 'AIDE');
 
   if LaunchOption.Checked then
     if not ExecAsOriginalUser(ExePath, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode) then

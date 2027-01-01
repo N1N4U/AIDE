@@ -69,7 +69,7 @@ export function requestDialog(options: DialogOptions): Promise<string | null> {
   return new Promise(resolve => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = document.createElement('dialog');
-    dialog.className = 'aide-dialog';
+    dialog.className = options.preview !== undefined ? 'aide-dialog aide-dialog-wide' : 'aide-dialog';
     dialog.setAttribute('aria-label', options.title);
     const form = document.createElement('form');
     form.method = 'dialog';
@@ -86,7 +86,7 @@ export function requestDialog(options: DialogOptions): Promise<string | null> {
       const preview = document.createElement('textarea');
       preview.className = 'ds-input aide-dialog-preview';
       preview.readOnly = true;
-      preview.rows = 12;
+      preview.rows = 18;
       preview.value = options.preview;
       preview.setAttribute('aria-label', options.title + ' preview');
       form.append(preview);
