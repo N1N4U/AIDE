@@ -25,10 +25,14 @@ ArchitecturesAllowed=x64compatible arm64
 ArchitecturesInstallIn64BitMode=x64compatible arm64
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-CloseApplications=no
+CloseApplications=yes
+CloseApplicationsFilter=aide.exe
+RestartApplications=no
 OutputDir=..\dist
 OutputBaseFilename=aide-windows-setup
-SetupIconFile=..\deploy\icon.ico
+SetupIconFile=icon.ico
+WizardSmallImageFile=icon.png
+SetupLogging=yes
 UninstallDisplayIcon={app}\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -43,7 +47,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "addpath"; Description: "Add AIDE to user PATH"
 
 [Files]
-Source: "..\deploy\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{tmp}\aide.exe"; DestDir: "{app}"; DestName: "{#AppExeName}"; ExternalSize: 20000000; Flags: external ignoreversion
 
 [Icons]
 Name: "{group}\AIDE"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"
@@ -65,6 +70,7 @@ const
 
 var
   InstallSucceeded: Boolean;
+  DownloadPage: TDownloadWizardPage;
   DesktopOption, StartupOption, LaunchOption: TNewCheckBox;
 
 function CanLaunchAIDE(): Boolean;
@@ -127,14 +133,11 @@ begin
       MsgBox('Could not open AIDE: ' + SysErrorMessage(ResultCode), mbError, MB_OK);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ResultCode: Integer;
+procedure InitializeWizard;
 begin
-  // Cleanly stop any running AIDE process before replacing files so no lock popup appears.
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM aide.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
-  Result := '';
+  DownloadPage := CreateDownloadPage('Downloading AIDE',
+    'Setup will verify the download before installing it.', nil);
+  DownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
 function GetTargetAsset(): String;
@@ -145,72 +148,70 @@ begin
     Result := 'aide-windows-amd64.exe';
 end;
 
-function DownloadAndVerify(): String;
+function GetAssetChecksum(const AssetName: String): String;
 var
-  ScriptPath: String;
-  Script: TStringList;
-  ResultCode: Integer;
-  AppDir: String;
-  ExePath: String;
-  AssetName: String;
-  DownloadURL: String;
-  ScriptExePath: String;
+  Lines: TArrayOfString;
+  I, J: Integer;
+  Line, Name: String;
 begin
-  AppDir := ExpandConstant('{app}');
-  ExePath := AppDir + '\{#AppExeName}';
-  ScriptExePath := ExePath;
-  StringChangeEx(ScriptExePath, '''', '''''', True);
-  AssetName := GetTargetAsset();
-  DownloadURL := '{#BaseDownloadURL}/' + AssetName;
-  ScriptPath := ExpandConstant('{tmp}\aide-download.ps1');
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\SHA256SUMS.txt'), Lines) then
+    RaiseException('Could not read the release checksum list.');
 
-  Script := TStringList.Create;
-  try
-    Script.Add('$ErrorActionPreference = ''Stop''');
-    Script.Add('[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12');
-    Script.Add('$exe = ''' + ScriptExePath + '''');
-    Script.Add('$staged = $exe + ''.download''');
-    Script.Add('try {');
-    Script.Add('Invoke-WebRequest -Uri ''' + DownloadURL + ''' -OutFile $staged -UseBasicParsing');
-    Script.Add('$resp = Invoke-WebRequest -Uri ''{#SumsURL}'' -UseBasicParsing');
-    Script.Add('if ($resp.Content -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($resp.Content) } else { $sums = [string]$resp.Content }');
-    Script.Add('$line = ($sums -split "\r?\n" | Where-Object { $_ -match ''' + AssetName + ''' } | Select-Object -First 1)');
-    Script.Add('if (-not $line) { throw ''Checksum entry not found for ' + AssetName + ''' }');
-    Script.Add('$expected = ($line.Trim() -split ''\s+'')[0].ToLower()');
-    Script.Add('$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $staged).Hash.ToLower()');
-    Script.Add('if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }');
-    Script.Add('if ([IO.File]::Exists($exe)) { [IO.File]::Replace($staged, $exe, $null) } else { [IO.File]::Move($staged, $exe) }');
-    Script.Add('} finally { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }');
-    Script.SaveToFile(ScriptPath);
-  finally
-    Script.Free;
-  end;
-
-  if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  for I := 0 to GetArrayLength(Lines) - 1 do
   begin
-    Result := 'Failed to launch PowerShell to download ' + AssetName + '.';
+    Line := Trim(Lines[I]);
+    if Length(Line) <= 64 then
+      continue;
+    if (Line[65] <> ' ') and (Line[65] <> #9) then
+      continue;
+    Name := Trim(Copy(Line, 66, Length(Line)));
+    if Copy(Name, 1, 1) = '*' then
+      Delete(Name, 1, 1);
+    if Name <> AssetName then
+      continue;
+
+    Result := Lowercase(Copy(Line, 1, 64));
+    for J := 1 to Length(Result) do
+      if Pos(Result[J], '0123456789abcdef') = 0 then
+        RaiseException('Invalid SHA-256 checksum for ' + AssetName + '.');
     exit;
   end;
-  if (ResultCode <> 0) or (not FileExists(ExePath)) then
-  begin
-    Result := 'Failed to download or verify ' + AssetName + ' (exit code ' + IntToStr(ResultCode) + '). Check your internet connection and try again.';
-    exit;
-  end;
-  DeleteFile(ScriptPath);
+  RaiseException('No SHA-256 checksum was published for ' + AssetName + '.');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AssetName, Expected: String;
+begin
   Result := '';
+  AssetName := GetTargetAsset();
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Clear;
+      DownloadPage.Add('{#SumsURL}', 'SHA256SUMS.txt', '');
+      DownloadPage.Download;
+      Expected := GetAssetChecksum(AssetName);
+
+      DownloadPage.Clear;
+      DownloadPage.Add('{#BaseDownloadURL}/' + AssetName, 'aide.exe', Expected);
+      DownloadPage.Download;
+    except
+      if DownloadPage.AbortedByUser then
+        Result := 'AIDE download was canceled.'
+      else
+        Result := 'Could not prepare ' + AssetName + ' for installation: ' + GetExceptionMessage;
+      Log(Result);
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ErrMsg: String;
 begin
   if CurStep = ssPostInstall then
-  begin
-    ErrMsg := DownloadAndVerify();
-    InstallSucceeded := ErrMsg = '';
-    if not InstallSucceeded then
-      MsgBox(ErrMsg, mbCriticalError, MB_OK);
-  end;
+    InstallSucceeded := FileExists(ExpandConstant('{app}\{#AppExeName}'));
 end;
 
 function NeedsAddPath(Param: String): Boolean;
