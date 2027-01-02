@@ -101,7 +101,11 @@ func cmdInit(args []string) error {
 			return fmt.Errorf("initial baseline checkpoint failed: %w", err)
 		}
 	}
-	if nodes, err := contextgit.ListNodes(*dir); err == nil && len(nodes) == 0 {
+	nodes, err := contextgit.ListNodes(*dir)
+	if err != nil {
+		return fmt.Errorf("list nodes failed: %w", err)
+	}
+	if len(nodes) == 0 {
 		if _, err := contextgit.AutoIndex(*dir); err != nil {
 			return fmt.Errorf("auto-index failed: %w", err)
 		}
@@ -112,6 +116,8 @@ func cmdInit(args []string) error {
 		if _, err := lean.WriteIndexAndNodes(*dir, nodes); err != nil {
 			return fmt.Errorf("write index.toon failed: %w", err)
 		}
+	}
+	if _, statErr := os.Stat(*dir + "/.ai/snapshot.md"); os.IsNotExist(statErr) {
 		eff, err := rules.Load(*dir)
 		if err != nil {
 			return fmt.Errorf("load rules failed: %w", err)

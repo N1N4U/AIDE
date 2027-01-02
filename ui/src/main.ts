@@ -263,6 +263,8 @@ let providerEnvName = 'Local';
 let providerCheckedAt = '';
 let startupUpdateRan = false;
 let forceScrollBottom = false;
+let lastScrolledThreadKey = '';
+let lastScrolledMsgCount = 0;
 let addMenuOpen = false;
 let catalogsRefreshing = false;
 let usageData: ProviderUsage[] = [];
@@ -1562,13 +1564,19 @@ function render() {
     dialogTrigger = null;
   }
 
-  if (forceScrollBottom) {
+  const curKey = threadKey();
+  const curMsgCount = currentMessages().length;
+  const threadChanged = curKey !== lastScrolledThreadKey || (curKey === lastScrolledThreadKey && lastScrolledMsgCount === 0 && curMsgCount > 0);
+  if (forceScrollBottom || threadChanged) {
     const el = document.getElementById('chat-scroll');
     if (el) el.scrollTop = el.scrollHeight;
     forceScrollBottom = false;
+    lastScrolledThreadKey = curKey;
+    lastScrolledMsgCount = curMsgCount;
   } else if (prevScroll !== undefined) {
     const el = document.getElementById('chat-scroll');
     if (el) el.scrollTop = prevScroll;
+    lastScrolledMsgCount = curMsgCount;
   }
   const terminalHost = root.querySelector<HTMLElement>('#native-terminal-host');
   if (terminalHost && state.activeDir) {

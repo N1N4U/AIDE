@@ -193,6 +193,21 @@ func (s *Service) RunWorkflowPipeline(dir, threadID, goal, fallbackProvider stri
 			}
 			st.Summary = fmt.Sprintf("%s → exit %d", eff.BuildCmd, code)
 
+		case "test":
+			if strings.TrimSpace(eff.TestCmd) == "" {
+				st.Status = "pass"
+				st.Summary = "No test_cmd configured (skipped)"
+				res.Stages = append(res.Stages, st)
+				continue
+			}
+			sh, _ := s.RunShellCommand(dir, eff.TestCmd)
+			code := sh.ExitCode
+			ev.ExitCode = &code
+			if code != 0 {
+				lastBuildErr = sh.Output
+			}
+			st.Summary = fmt.Sprintf("%s → exit %d", eff.TestCmd, code)
+
 		case "list_changes":
 			drift, _ := contextgit.DetectDrift(dir)
 			changed := append(append([]string{}, drift.Added...), drift.Modified...)
@@ -251,11 +266,20 @@ func (s *Service) RunWorkflowPipeline(dir, threadID, goal, fallbackProvider stri
 				}
 			}
 			if stage == "fix" {
-				code := 0
-				if runErr != nil {
-					code = 1
+				cmdToRun := strings.TrimSpace(eff.TestCmd)
+				if cmdToRun == "" {
+					cmdToRun = strings.TrimSpace(eff.BuildCmd)
 				}
-				ev.ExitCode = &code
+				if cmdToRun != "" {
+					sh, serr := s.RunShellCommand(dir, cmdToRun)
+					if serr == nil {
+						code := sh.ExitCode
+						ev.ExitCode = &code
+					}
+				} else if runErr == nil {
+					code := 0
+					ev.ExitCode = &code
+				}
 			}
 		}
 

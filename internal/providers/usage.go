@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -205,8 +206,32 @@ func fetchAntigravityUsage(ctx context.Context, inst Instance, res ProviderUsage
 		res.Message = "Sign in with Google (`agy login`) to see Antigravity limits."
 		return res
 	}
+	sortUsageWindows(res.Windows)
 	res.Available = true
 	return res
+}
+
+func usageKindRank(kind string) int {
+	switch kind {
+	case "session":
+		return 0
+	case "weekly":
+		return 1
+	case "monthly":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func sortUsageWindows(windows []UsageWindow) {
+	sort.SliceStable(windows, func(i, j int) bool {
+		ri, rj := usageKindRank(windows[i].Kind), usageKindRank(windows[j].Kind)
+		if ri != rj {
+			return ri < rj
+		}
+		return windows[i].Label < windows[j].Label
+	})
 }
 
 func fetchCodexUsage(ctx context.Context, inst Instance, res ProviderUsage) ProviderUsage {
@@ -327,6 +352,7 @@ func fetchCodexUsage(ctx context.Context, inst Instance, res ProviderUsage) Prov
 		res.Message = "No rate limit windows returned by Codex."
 		return res
 	}
+	sortUsageWindows(res.Windows)
 	res.Available = true
 	return res
 }
