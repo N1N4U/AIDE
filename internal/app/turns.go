@@ -13,6 +13,7 @@ import (
 
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/N1N4U/AIDE/internal/providers"
+	"github.com/N1N4U/AIDE/internal/settings"
 	"github.com/google/uuid"
 )
 
@@ -331,6 +332,13 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			}
 		}
 		err = providers.RunAntigravity(ctx, dir, input.String(), onText, func(req providers.PermissionRequest) string {
+			if !req.Question {
+				if cfg, cerr := settings.Load(); cerr == nil {
+					if autoID := autoApproveOption(cfg.PermissionMode, req); autoID != "" {
+						return autoID
+					}
+				}
+			}
 			pending := &pendingPermission{card: PermissionCard{ID: uuid.NewString(), Title: req.Title, Question: req.Question, Options: req.Options}, selected: make(chan string, 1)}
 			active.mu.Lock()
 			active.permission = pending
@@ -421,4 +429,35 @@ func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.Thre
 		}
 	}
 	return contextgit.CreateChildThread(dir, id, "New Thread", parent, nil)
+}
+
+func autoApproveOption(mode string, req providers.PermissionRequest) string {
+	findAllow := func() string {
+		for _, opt := range req.Options {
+			if opt.Kind == "allow_once" {
+				return opt.ID
+			}
+		}
+		return ""
+	}
+	title := strings.ToLower(req.Title)
+	switch mode {
+	case "full_access":
+		return findAllow()
+	case "auto_accept_edits":
+		for _, kw := range []string{"edit", "write", "patch", "create", "replace", "update file"} {
+			if strings.Contains(title, kw) {
+				return findAllow()
+			}
+		}
+	case "auto":
+		destructive := []string{"rm ", "remove-item", "del ", "rmdir", "git push", "git reset", "format", "drop "}
+		for _, bad := range destructive {
+			if strings.Contains(title, bad) {
+				return ""
+			}
+		}
+		return findAllow()
+	}
+	return ""
 }

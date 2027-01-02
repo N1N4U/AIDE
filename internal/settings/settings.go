@@ -17,11 +17,20 @@ type Layout struct {
 	EditorRatio   float64 `json:"editor_ratio"`
 }
 
+// Panels controls visibility toggles for workspace panes across Chat and Code modes.
+type Panels struct {
+	ShowTerminal bool `json:"show_terminal"`
+	ShowEditor   bool `json:"show_editor"`
+	ShowExplorer bool `json:"show_explorer"`
+}
+
 // Settings holds global AIDE preferences persisted in %AppData%\AIDE\settings.json.
 type Settings struct {
 	Mode             string `json:"mode"`
+	PermissionMode   string `json:"permission_mode"`
 	SidebarCollapsed bool   `json:"sidebar_collapsed"`
 	SideTab          string `json:"side_tab"`
+	Panels           Panels `json:"panels"`
 	Layout           Layout `json:"layout"`
 }
 
@@ -29,8 +38,14 @@ type Settings struct {
 func Default() Settings {
 	return Settings{
 		Mode:             "chat",
+		PermissionMode:   "supervised",
 		SidebarCollapsed: false,
 		SideTab:          "terminal",
+		Panels: Panels{
+			ShowTerminal: true,
+			ShowEditor:   true,
+			ShowExplorer: true,
+		},
 		Layout: Layout{
 			SidebarWidth:  244,
 			SideWidth:     390,
@@ -45,6 +60,11 @@ func clamp(s Settings) Settings {
 	def := Default()
 	if s.Mode != "chat" && s.Mode != "code" {
 		s.Mode = def.Mode
+	}
+	switch s.PermissionMode {
+	case "supervised", "auto_accept_edits", "auto", "full_access":
+	default:
+		s.PermissionMode = def.PermissionMode
 	}
 	switch s.SideTab {
 	case "terminal", "graph", "checkpoints", "rules":

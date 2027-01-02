@@ -40,7 +40,18 @@ type ChatMsg = { activity?: string[]; attachments?: string[]; id: string; role: 
 type OpenTab = { untitled?: boolean; path: string; content: string; original: string };
 type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
 type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
-type GlobalSettings = { mode: 'chat' | 'code'; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; layout: LayoutSettings };
+type PanelSettings = { show_terminal: boolean; show_editor: boolean; show_explorer: boolean };
+type PermissionMode = 'supervised' | 'auto_accept_edits' | 'auto' | 'full_access';
+type GlobalSettings = { mode: 'chat' | 'code'; permission_mode: PermissionMode; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; panels: PanelSettings; layout: LayoutSettings };
+
+const DEFAULT_PANELS: PanelSettings = { show_terminal: true, show_editor: true, show_explorer: true };
+
+const PERM_MODES: { id: PermissionMode; label: string; desc: string; icon: string }[] = [
+  { id: 'supervised', label: 'Supervised', desc: 'Ask before commands and file changes.', icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>` },
+  { id: 'auto_accept_edits', label: 'Auto-accept edits', desc: 'Auto-approve edits, ask before other actions.', icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>` },
+  { id: 'auto', label: 'Auto', desc: 'Supported providers approve routine actions; others still ask.', icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>` },
+  { id: 'full_access', label: 'Full access', desc: 'Allow commands and edits without prompts.', icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="4" y1="4" x2="20" y2="20"/></svg>` },
+];
 
 const DEFAULT_LAYOUT: LayoutSettings = {
   sidebar_width: 244,
@@ -66,6 +77,10 @@ const icons = {
 
 const state = {
   mode: 'chat' as 'chat' | 'code',
+  permissionMode: 'supervised' as PermissionMode,
+  permMenuOpen: false,
+  panels: { ...DEFAULT_PANELS } as PanelSettings,
+  explorerClip: null as null | { path: string; mode: 'cut' | 'copy' },
   sidebarCollapsed: false,
   sideTab: 'terminal' as 'terminal' | 'graph' | 'checkpoints' | 'rules',
   layout: { ...DEFAULT_LAYOUT } as LayoutSettings,
@@ -163,7 +178,7 @@ function renderTreeNodes(nodes: TreeNode[], depth = 0): string {
     if (n.isDir) {
       const open = forceOpen || state.expandedFolders.has(n.path);
       return `
-        <div class="tree-row" data-folder="${esc(n.path)}" data-ctx-dir="${esc(n.path)}" style="padding-left:${pad}px">
+        <div class="tree-row" draggable="true" data-drag-path="${esc(n.path)}" data-drop-dir="${esc(n.path)}" data-folder="${esc(n.path)}" data-ctx-dir="${esc(n.path)}" style="padding-left:${pad}px">
           <span class="faint" style="display:flex">${open ? icons.chevronDown : icons.chevron}</span>
           <span class="muted" style="display:flex">${icons.folder}</span>
           <span class="tree-label">${esc(n.name)}</span>
@@ -173,7 +188,7 @@ function renderTreeNodes(nodes: TreeNode[], depth = 0): string {
     }
     const active = n.path === state.activeFile;
     return `
-      <div class="tree-row ${active ? 'is-active' : ''}" data-open-file="${esc(n.path)}" data-ctx-file="${esc(n.path)}" style="padding-left:${pad + 14}px">
+      <div class="tree-row ${active ? 'is-active' : ''}" draggable="true" data-drag-path="${esc(n.path)}" data-open-file="${esc(n.path)}" data-ctx-file="${esc(n.path)}" style="padding-left:${pad + 14}px">
         <span class="file-icon" data-extension="${esc(n.name.split('.').pop()?.toLowerCase() || '')}">${icons.file}</span>
         <span class="tree-label">${esc(n.name)}</span>
       </div>
@@ -185,11 +200,15 @@ async function persistSettings() {
   try {
     const saved = await call<GlobalSettings>('SaveSettings', {
       mode: state.mode,
+      permission_mode: state.permissionMode,
       sidebar_collapsed: state.sidebarCollapsed,
       side_tab: state.sideTab,
+      panels: state.panels,
       layout: state.layout
     });
     if (saved?.layout) state.layout = saved.layout;
+    if (saved?.permission_mode) state.permissionMode = saved.permission_mode;
+    if (saved?.panels) state.panels = saved.panels;
   } catch {
     // non-fatal
   }
@@ -214,8 +233,10 @@ async function refreshAll() {
         const s = await call<GlobalSettings>('LoadSettings');
         if (s) {
           state.mode = s.mode === 'code' ? 'code' : 'chat';
+          state.permissionMode = s.permission_mode || 'supervised';
           state.sidebarCollapsed = !!s.sidebar_collapsed;
           state.sideTab = s.side_tab || 'terminal';
+          if (s.panels) state.panels = { ...DEFAULT_PANELS, ...s.panels };
           if (s.layout) state.layout = { ...DEFAULT_LAYOUT, ...s.layout };
         }
       } catch {
@@ -331,12 +352,12 @@ function renderSidebar(): string {
 
       ${c ? '' : `
         <div class="sidebar-search">
-          <div style="position:relative;flex:1">
+          <div style="position:relative;flex:1;display:flex;align-items:center">
             <input class="ds-input" id="sidebar-search" value="${esc(state.sidebarQuery)}" placeholder="Search..." style="padding-left:28px" />
-            <span class="faint" style="position:absolute;left:9px;top:9px;pointer-events:none;display:flex">${icons.search}</span>
+            <span class="faint" style="position:absolute;left:9px;top:50%;transform:translateY(-50%);pointer-events:none;display:flex">${icons.search}</span>
           </div>
           <button class="icon-btn ${state.showArchived ? 'is-active' : ''}" id="toggle-archived" aria-pressed="${state.showArchived}" aria-label="Archived and deleted threads" title="Show archived and deleted threads"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM9 12h6"/></svg></button>
-          <button class="icon-btn" id="btn-open-cs-modal" title="Open / Init Codespace" style="border-color:var(--ds-border);background:var(--ds-subtle)">${icons.plus}</button>
+          <button class="icon-btn" id="btn-open-cs-modal" title="Open / Init Codespace">${icons.plus}</button>
         </div>
       `}
 
@@ -588,7 +609,20 @@ function renderChatPane(): string {
             </select>
             <button class="ds-btn ds-btn-sm" id="btn-handoff" title="Generate structured handoff.md">Handoff</button>
             <span class="spacer"></span>
-            <span class="faint" style="font-size:10.5px">Ctrl+Enter</span>
+            ${(() => {
+              const activePerm = PERM_MODES.find(m => m.id === state.permissionMode) || PERM_MODES[0];
+              return `<div class="perm-picker">
+                <button class="perm-trigger" id="btn-perm-trigger" title="Global permission mode (shared across all codespaces)">${activePerm.icon}<span>${esc(activePerm.label)}</span></button>
+                ${state.permMenuOpen ? `<div class="perm-popover">
+                  <div class="perm-title">Permissions (Global)</div>
+                  <div class="perm-seg">
+                    ${PERM_MODES.map(m => `<button class="perm-seg-btn ${m.id === state.permissionMode ? 'is-active' : ''}" data-perm-mode="${m.id}" title="${esc(m.label)}">${m.icon}</button>`).join('')}
+                  </div>
+                  <div class="perm-desc-title">${esc(activePerm.label)}</div>
+                  <div class="perm-desc-text">${esc(activePerm.desc)}</div>
+                </div>` : ''}
+              </div>`;
+            })()}
             ${activeTurn?.key === threadKey() ? `<button class="ds-btn" id="btn-stop-turn">Stop</button>` : `<button class="send-btn" id="btn-send-prompt" title="Send prompt">${icons.send}</button>`}
           </div>
         </div>
@@ -718,10 +752,12 @@ function renderChatSidePane(code = false): string {
 
 function renderCodeEditorStack(): string {
   const active = state.openTabs.find((t) => t.path === state.activeFile);
+  const showEd = state.panels.show_editor;
+  const showTerm = state.panels.show_terminal;
 
   return `
     <div class="frame-editor-stack">
-      <section class="frame frame-editor">
+      ${showEd ? `<section class="frame frame-editor" style="${showTerm ? '' : 'flex:1 1 0'}">
         <div class="editor-tabs">
           ${state.openTabs.map((t) => {
             const name = t.path.split('/').pop() || t.path;
@@ -744,11 +780,11 @@ function renderCodeEditorStack(): string {
           <div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--ds-text-faint);background:var(--theme-bg-base)">
           </div>
         `}
-      </section>
+      </section>` : ''}
 
-      <div class="splitter splitter-h" data-resize="editor"></div>
+      ${showEd && showTerm ? `<div class="splitter splitter-h" data-resize="editor"></div>` : ''}
 
-      ${renderChatSidePane(true)}
+      ${showTerm ? renderChatSidePane(true).replace('frame-terminal-bottom"', `frame-terminal-bottom" style="${showEd ? '' : 'flex:1 1 0'}"`) : ''}
     </div>
   `;
 }
@@ -923,13 +959,22 @@ function renderContextMenu(): string {
     </div>`;
   }
   if (m.codespace) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="remove-codespace">Remove from AIDE</button></div>`;
+  const hasClip = !!state.explorerClip;
   return `
     <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
-      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File</button><button class="ctx-item" data-ctx-action="newfolder">New Folder</button><button class="ctx-item" data-ctx-action="folder-terminal">Open in Terminal</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
-      <button class="ctx-item" data-ctx-action="mention">Add @${esc(m.path.split('/').pop() || m.path)} to Chat</button>
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="newfile">New File...</button><button class="ctx-item" data-ctx-action="newfolder">New Folder...</button><button class="ctx-item" data-ctx-action="folder-terminal">Open in Terminal</button>` : `<button class="ctx-item" data-ctx-action="open">Open in Editor</button>`}
+      <button class="ctx-item" data-ctx-action="reveal">Reveal in File Explorer</button>
+      <div class="ctx-sep"></div>
+      ${m.root ? '' : `<button class="ctx-item" data-ctx-action="cut-entry">Cut</button><button class="ctx-item" data-ctx-action="copy-entry">Copy</button>`}
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="paste-entry" ${hasClip ? '' : 'disabled style="opacity:.4;pointer-events:none"'}>Paste${hasClip ? ` (${esc(state.explorerClip!.mode)})` : ''}</button>` : ''}
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" data-ctx-action="copy-abs-path">Copy Path</button>
       <button class="ctx-item" data-ctx-action="copypath">Copy Relative Path</button>
-      ${m.root ? '' : '<button class="ctx-item" data-ctx-action="rename-entry">Rename</button><button class="ctx-item" data-ctx-action="delete-entry">Delete</button>'}
-
+      <button class="ctx-item" data-ctx-action="copy-tree-root">Copy File Tree</button>
+      ${m.isDir ? `<button class="ctx-item" data-ctx-action="copy-tree-here">Copy File Tree From This Directory</button>` : ''}
+      <button class="ctx-item" data-ctx-action="copy-dir-tree">Copy Directory Tree</button>
+      <button class="ctx-item" data-ctx-action="mention">Add @${esc(m.path.split('/').pop() || m.path)} to Chat</button>
+      ${m.root ? '' : `<div class="ctx-sep"></div><button class="ctx-item" data-ctx-action="rename-entry">Rename...</button><button class="ctx-item danger" data-ctx-action="delete-entry">Delete</button>`}
     </div>
   `;
 }
@@ -968,7 +1013,14 @@ function render() {
   const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
 
   const markup = `
-    <header class="titlebar"><div class="titlebar-space"><button id="btn-brand" class="brand-btn" aria-label="Expand sidebar"><img src="./logo.svg" alt="" class="brand-logo" /><span class="brand-title">AIDE</span></button><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.codespaces.find(entry => entry.path === state.activeDir)?.name || "Open Folder")}</button><div class="titlebar-actions">          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+    <header class="titlebar"><div class="titlebar-space"><button id="btn-brand" class="brand-btn" aria-label="Expand sidebar"><img src="./logo.svg" alt="" class="brand-logo" /><span class="brand-title">AIDE</span></button><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.codespaces.find(entry => entry.path === state.activeDir)?.name || "Open Folder")}</button><div class="titlebar-actions">
+          <div class="panel-toggles" aria-label="Toggle panels">
+            <button class="panel-toggle-btn ${!state.sidebarCollapsed ? 'is-on' : ''}" data-toggle-panel="sidebar" title="Toggle Codespaces sidebar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg></button>
+            ${state.mode === 'code' ? `<button class="panel-toggle-btn ${state.panels.show_editor ? 'is-on' : ''}" data-toggle-panel="editor" title="Toggle Code Editor"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="8 8 4 12 8 16"/><polyline points="16 8 20 12 16 16"/></svg></button>` : ''}
+            <button class="panel-toggle-btn ${state.panels.show_terminal ? 'is-on' : ''}" data-toggle-panel="terminal" title="${state.mode === 'chat' ? 'Toggle Terminal / Utility panel' : 'Toggle bottom panel'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/></svg></button>
+            ${state.mode === 'code' ? `<button class="panel-toggle-btn ${state.panels.show_explorer ? 'is-on' : ''}" data-toggle-panel="explorer" title="Toggle File Explorer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg></button>` : ''}
+          </div>
+          <div class="mode-switch" role="tablist" aria-label="Workspace mode">
             <button class="mode-btn ${state.mode === 'chat' ? 'is-active' : ''}" data-mode="chat">Chat</button>
             <button class="mode-btn ${state.mode === 'code' ? 'is-active' : ''}" data-mode="code">Code</button>
           </div><button data-window="minimize" aria-label="Minimize"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 8h10"/></svg></button><button data-window="maximize" aria-label="Toggle maximize"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button><button data-window="close" aria-label="Close"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button></div></header>
@@ -976,8 +1028,8 @@ function render() {
       ${renderSidebar()}
       ${state.sidebarCollapsed ? `<div style="width:8px;flex-shrink:0"></div>` : `<div class="splitter splitter-v" data-resize="sidebar"></div>`}
       ${state.mode === 'chat'
-        ? `${renderChatPane()}<div class="splitter splitter-v" data-resize="side"></div>${renderChatSidePane()}`
-        : `<div class="frame-code-center" id="code-center">${renderChatPane()}<div class="splitter splitter-v" data-resize="chat"></div>${renderCodeEditorStack()}</div><div class="splitter splitter-v" data-resize="explorer"></div>${renderExplorer()}`
+        ? `${renderChatPane()}${state.panels.show_terminal ? `<div class="splitter splitter-v" data-resize="side"></div>${renderChatSidePane()}` : ''}`
+        : `<div class="frame-code-center" id="code-center">${renderChatPane()}${state.panels.show_editor || state.panels.show_terminal ? `<div class="splitter splitter-v" data-resize="chat"></div>${renderCodeEditorStack()}` : ''}</div>${state.panels.show_explorer ? `<div class="splitter splitter-v" data-resize="explorer"></div>${renderExplorer()}` : ''}`
       }
     </div>
     ${renderModal()}
@@ -1595,6 +1647,82 @@ function bindEvents(root: HTMLElement) {
     await refreshAll();
   }, { signal: bindings?.signal });
 
+  // Panel visibility toggles (left of Chat | Code)
+  root.querySelectorAll<HTMLElement>('[data-toggle-panel]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.togglePanel;
+      if (p === 'sidebar') state.sidebarCollapsed = !state.sidebarCollapsed;
+      if (p === 'terminal') state.panels.show_terminal = !state.panels.show_terminal;
+      if (p === 'editor') state.panels.show_editor = !state.panels.show_editor;
+      if (p === 'explorer') state.panels.show_explorer = !state.panels.show_explorer;
+      void persistSettings();
+      render();
+    }, { signal: bindings?.signal })
+  );
+
+  // Global Permission Mode picker
+  root.querySelector('#btn-perm-trigger')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.permMenuOpen = !state.permMenuOpen;
+    render();
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLElement>('[data-perm-mode]').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mode = btn.dataset.permMode as PermissionMode;
+      state.permissionMode = mode;
+      state.permMenuOpen = false;
+      void persistSettings();
+      const info = PERM_MODES.find(m => m.id === mode);
+      toast(`Permissions: ${info?.label || mode} (global)`);
+      render();
+    }, { signal: bindings?.signal })
+  );
+
+  // File Explorer drag-and-drop move
+  root.querySelectorAll<HTMLElement>('[data-drag-path]').forEach((el) => {
+    el.addEventListener('dragstart', (e) => {
+      e.dataTransfer?.setData('text/aide-path', el.dataset.dragPath || '');
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    }, { signal: bindings?.signal });
+  });
+  root.querySelectorAll<HTMLElement>('[data-drop-dir]').forEach((el) => {
+    el.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types.includes('text/aide-path')) {
+        e.preventDefault();
+        el.classList.add('is-drop-target');
+      }
+    }, { signal: bindings?.signal });
+    el.addEventListener('dragleave', () => el.classList.remove('is-drop-target'), { signal: bindings?.signal });
+    el.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      el.classList.remove('is-drop-target');
+      const src = e.dataTransfer?.getData('text/aide-path') || '';
+      const dst = el.dataset.dropDir || '.';
+      if (!src || src === dst || !state.activeDir) return;
+      try {
+        await call('MoveWorkspaceEntry', state.activeDir, src, dst);
+        await refreshAll();
+        toast(`Moved ${src.split('/').pop()} → ${dst}`);
+      } catch (error) { toast(String(error), 'error'); }
+    }, { signal: bindings?.signal });
+  });
+  const explorerPane = root.querySelector<HTMLElement>('.frame-explorer');
+  explorerPane?.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types.includes('text/aide-path')) e.preventDefault();
+  }, { signal: bindings?.signal });
+  explorerPane?.addEventListener('drop', async (e) => {
+    if ((e.target as HTMLElement)?.closest('[data-drop-dir]')) return;
+    e.preventDefault();
+    const src = e.dataTransfer?.getData('text/aide-path') || '';
+    if (!src || !src.includes('/') || !state.activeDir) return;
+    try {
+      await call('MoveWorkspaceEntry', state.activeDir, src, '.');
+      await refreshAll();
+      toast(`Moved ${src.split('/').pop()} → root`);
+    } catch (error) { toast(String(error), 'error'); }
+  }, { signal: bindings?.signal });
+
   const openContext = (event: MouseEvent) => {
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs], [data-ctx-root]');
     if (!target) return;
@@ -1654,6 +1782,47 @@ function bindEvents(root: HTMLElement) {
           attachmentDrafts.set(threadKey(), [...new Set([...currentAttachments(), target.path || '.'])]);
         }
         if (act === 'copypath') await navigator.clipboard?.writeText(target.path || '.');
+        if (act === 'copy-abs-path') {
+          const sep = state.activeDir.includes('\\') ? '\\' : '/';
+          const full = target.path ? `${state.activeDir}${sep}${target.path.replace(/\//g, sep)}` : state.activeDir;
+          await navigator.clipboard?.writeText(full);
+          toast('Copied path');
+        }
+        if (act === 'reveal') {
+          try { await call('RevealInExplorer', state.activeDir, target.path || '.'); }
+          catch (error) { toast(String(error), 'error'); }
+        }
+        if (act === 'cut-entry') {
+          state.explorerClip = { path: target.path, mode: 'cut' };
+          toast(`Cut ${target.path}`);
+        }
+        if (act === 'copy-entry') {
+          state.explorerClip = { path: target.path, mode: 'copy' };
+          toast(`Copied ${target.path}`);
+        }
+        if (act === 'paste-entry' && state.explorerClip) {
+          const clip = state.explorerClip;
+          const destDir = target.path || '.';
+          try {
+            if (clip.mode === 'cut') {
+              await call('MoveWorkspaceEntry', state.activeDir, clip.path, destDir);
+              state.explorerClip = null;
+            } else {
+              await call('CopyWorkspaceEntry', state.activeDir, clip.path, destDir);
+            }
+            await refreshAll();
+            toast(clip.mode === 'cut' ? 'Moved item' : 'Copied item');
+          } catch (error) { toast(String(error), 'error'); }
+        }
+        if (act === 'copy-tree-root' || act === 'copy-tree-here' || act === 'copy-dir-tree') {
+          try {
+            const start = act === 'copy-tree-root' ? '.' : (target.path || '.');
+            const dirsOnly = act === 'copy-dir-tree';
+            const treeText = await call<string>('CopyFileTree', state.activeDir, start, dirsOnly);
+            await navigator.clipboard?.writeText(treeText);
+            toast(dirsOnly ? 'Copied directory tree' : 'Copied file tree');
+          } catch (error) { toast(String(error), 'error'); }
+        }
         if (act === 'remove-codespace') {
           const entry = state.codespaces.find(item => item.path === target.path);
           if (entry) {
@@ -1740,7 +1909,8 @@ async function openFolder() {
 }
 
 installOverlayKeys(() => {
-  if (attachmentMenu) attachmentMenu = false;
+  if (state.permMenuOpen) state.permMenuOpen = false;
+  else if (attachmentMenu) attachmentMenu = false;
   else if (pickerOpen) pickerOpen = false;
   else if (state.ctxMenu) state.ctxMenu = null;
   else if (state.modal) state.modal = null;

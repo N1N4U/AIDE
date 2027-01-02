@@ -83,6 +83,10 @@ func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
 	if err != nil {
 		return meta, err
 	}
+	// Baseline files.json once on brand-new codespace so Checkpoint starts at (0).
+	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "checkpoints", "files.json")); os.IsNotExist(statErr) {
+		_, _ = contextgit.Checkpoint(dir, "initial baseline", nil)
+	}
 	return meta, ensureInitialThread(dir)
 }
 
@@ -540,6 +544,181 @@ func (s *Service) DeleteWorkspaceEntry(dir, entry string) error {
 	}
 	defer root.Close()
 	return root.Remove(entry)
+}
+
+func safeResolve(dir, relPath string) (string, error) {
+	root, err := registeredRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	_ = root.Close()
+	absRoot, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(filepath.Join(absRoot, relPath))
+	if clean != absRoot && !strings.HasPrefix(strings.ToLower(clean), strings.ToLower(absRoot+string(filepath.Separator))) {
+		return "", errors.New("path escapes codespace root")
+	}
+	return clean, nil
+}
+
+// RevealInExplorer opens the OS file manager highlighting the given relative path.
+func (s *Service) RevealInExplorer(dir, relPath string) error {
+	target, err := safeResolve(dir, relPath)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+			cmd = exec.Command("explorer.exe", target)
+		} else {
+			cmd = exec.Command("explorer.exe", "/select,", target)
+		}
+	case "darwin":
+		cmd = exec.Command("open", "-R", target)
+	default:
+		if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() {
+			target = filepath.Dir(target)
+		}
+		cmd = exec.Command("xdg-open", target)
+	}
+	return cmd.Start()
+}
+
+// MoveWorkspaceEntry moves a file or folder into targetDirRel (drag-and-drop or Cut+Paste).
+func (s *Service) MoveWorkspaceEntry(dir, srcRel, targetDirRel string) error {
+	src, err := safeResolve(dir, srcRel)
+	if err != nil {
+		return err
+	}
+	dstDir, err := safeResolve(dir, targetDirRel)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(dstDir); err != nil || !info.IsDir() {
+		return errors.New("destination is not a directory")
+	}
+	dst := filepath.Join(dstDir, filepath.Base(src))
+	if strings.EqualFold(src, dst) {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(dst)+string(filepath.Separator), strings.ToLower(src)+string(filepath.Separator)) {
+		return errors.New("cannot move a folder inside itself")
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("destination %q already exists", filepath.Base(src))
+	}
+	return os.Rename(src, dst)
+}
+
+// CopyWorkspaceEntry copies a file or folder into targetDirRel (Copy+Paste).
+func (s *Service) CopyWorkspaceEntry(dir, srcRel, targetDirRel string) error {
+	src, err := safeResolve(dir, srcRel)
+	if err != nil {
+		return err
+	}
+	dstDir, err := safeResolve(dir, targetDirRel)
+	if err != nil {
+		return err
+	}
+	base := filepath.Base(src)
+	dst := filepath.Join(dstDir, base)
+	if _, err := os.Stat(dst); err == nil {
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		for i := 1; i < 100; i++ {
+			candidate := filepath.Join(dstDir, fmt.Sprintf("%s-copy-%d%s", stem, i, ext))
+			if _, cerr := os.Stat(candidate); os.IsNotExist(cerr) {
+				dst = candidate
+				break
+			}
+		}
+	}
+	return copyRecursive(src, dst)
+}
+
+func copyRecursive(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, info.Mode())
+	}
+	if err := os.MkdirAll(dst, info.Mode()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := copyRecursive(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CopyFileTree returns a printable tree of files/directories starting at startRel.
+func (s *Service) CopyFileTree(dir, startRel string, dirsOnly bool) (string, error) {
+	base, err := safeResolve(dir, startRel)
+	if err != nil {
+		return "", err
+	}
+	ignore := map[string]bool{".git": true, "node_modules": true, "dist": true, "bin": true, "target": true}
+	var b strings.Builder
+	var walk func(abs, prefix string) error
+	walk = func(abs, prefix string) error {
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return err
+		}
+		filtered := make([]os.DirEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() && ignore[e.Name()] {
+				continue
+			}
+			if dirsOnly && !e.IsDir() {
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+		for i, e := range filtered {
+			last := i == len(filtered)-1
+			branch := "├── "
+			nextPrefix := prefix + "│   "
+			if last {
+				branch = "└── "
+				nextPrefix = prefix + "    "
+			}
+			name := e.Name()
+			if e.IsDir() {
+				name += "/"
+			}
+			b.WriteString(prefix + branch + name + "\n")
+			if e.IsDir() {
+				_ = walk(filepath.Join(abs, e.Name()), nextPrefix)
+			}
+		}
+		return nil
+	}
+	label := filepath.Base(base)
+	if startRel != "" && startRel != "." {
+		label = filepath.ToSlash(filepath.Clean(startRel))
+	}
+	b.WriteString(label + "/\n")
+	if err := walk(base, ""); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }
 func (s *Service) DiscoverProviderModels(provider string) (providers.Catalog, error) {
 	return providers.DiscoverModels(provider)

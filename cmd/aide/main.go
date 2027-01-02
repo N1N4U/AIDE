@@ -36,10 +36,21 @@ func main() {
 	mux.HandleFunc("/api/", makeRPCHandler(svc))
 	mux.Handle("/", fileServer)
 
+	var window *application.WebviewWindow
 	wailsApp := application.New(application.Options{
 		Name:        "AIDE",
 		Description: "Agentic IDE with Versioned Context Git, Lean FTS5 Mode, Rules & BYOS Providers",
 		Icon:        aide.AppIcon,
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "com.n1n4u.aide",
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+				if window != nil {
+					window.Restore()
+					window.Show()
+					window.Focus()
+				}
+			},
+		},
 		Services: []application.Service{
 			application.NewService(svc),
 		},
@@ -48,7 +59,7 @@ func main() {
 		},
 	})
 
-	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+	window = wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Frameless:                  true,
 		DefaultContextMenuDisabled: true,
 		StartState:                 application.WindowStateMaximised,
