@@ -97,19 +97,32 @@ func cmdInit(args []string) error {
 	}
 	// Match desktop InitCodespace: baseline checkpoint, auto-index, snapshot, and default thread.
 	if _, statErr := os.Stat(*dir + "/.ai/checkpoints/files.json"); os.IsNotExist(statErr) {
-		_, _ = contextgit.Checkpoint(*dir, "initial baseline", nil)
-	}
-	if nodes, _ := contextgit.ListNodes(*dir); len(nodes) == 0 {
-		if _, idxErr := contextgit.AutoIndex(*dir); idxErr == nil {
-			nodes, _ = contextgit.ListNodes(*dir)
-			_, _ = lean.WriteIndexAndNodes(*dir, nodes)
-			eff, _ := rules.Load(*dir)
-			_, _ = lean.BuildSnapshot(*dir, meta, eff.Body, "", nodes)
+		if _, err := contextgit.Checkpoint(*dir, "initial baseline", nil); err != nil {
+			return fmt.Errorf("initial baseline checkpoint failed: %w", err)
 		}
 	}
-	if _, terr := contextgit.ListThreads(*dir); terr == nil {
-		if threads, _ := contextgit.ListThreads(*dir); len(threads) == 0 {
-			_, _ = contextgit.CreateThread(*dir, "default", "New Thread", nil)
+	if nodes, err := contextgit.ListNodes(*dir); err == nil && len(nodes) == 0 {
+		if _, err := contextgit.AutoIndex(*dir); err != nil {
+			return fmt.Errorf("auto-index failed: %w", err)
+		}
+		nodes, err = contextgit.ListNodes(*dir)
+		if err != nil {
+			return fmt.Errorf("list nodes failed: %w", err)
+		}
+		if _, err := lean.WriteIndexAndNodes(*dir, nodes); err != nil {
+			return fmt.Errorf("write index.toon failed: %w", err)
+		}
+		eff, err := rules.Load(*dir)
+		if err != nil {
+			return fmt.Errorf("load rules failed: %w", err)
+		}
+		if _, err := lean.BuildSnapshot(*dir, meta, eff.Body, "", nodes); err != nil {
+			return fmt.Errorf("build snapshot failed: %w", err)
+		}
+	}
+	if threads, err := contextgit.ListThreads(*dir); err == nil && len(threads) == 0 {
+		if _, err := contextgit.CreateThread(*dir, "default", "New Thread", nil); err != nil {
+			return fmt.Errorf("create default thread failed: %w", err)
 		}
 	}
 	return printJSON(meta)

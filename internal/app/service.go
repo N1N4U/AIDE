@@ -87,12 +87,17 @@ func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
 	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "checkpoints", "files.json")); os.IsNotExist(statErr) {
 		_, _ = contextgit.Checkpoint(dir, "initial baseline", nil)
 	}
-	// Auto-index Context Git graph on first open if no nodes exist yet.
-	if existingNodes, _ := contextgit.ListNodes(dir); len(existingNodes) == 0 {
+	// Auto-index Context Git graph on first open if no nodes exist yet, and ensure snapshot.md exists.
+	nodes, _ := contextgit.ListNodes(dir)
+	if len(nodes) == 0 {
 		if _, idxErr := contextgit.AutoIndex(dir); idxErr == nil {
-			nodes, _ := contextgit.ListNodes(dir)
+			nodes, _ = contextgit.ListNodes(dir)
 			_, _ = lean.WriteIndexAndNodes(dir, nodes)
 		}
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "snapshot.md")); os.IsNotExist(statErr) {
+		eff, _ := rules.Load(dir)
+		_, _ = lean.BuildSnapshot(dir, meta, eff.Body, "", nodes)
 	}
 	return meta, ensureInitialThread(dir)
 }
@@ -120,6 +125,7 @@ func (s *Service) GetStatus(dir string) (StatusResponse, error) {
 	if err != nil {
 		return StatusResponse{}, err
 	}
+	_ = codespace.EnsureAgentsStub(dir, meta.Name)
 	drift, err := contextgit.DetectDrift(dir)
 	if err != nil {
 		return StatusResponse{}, err

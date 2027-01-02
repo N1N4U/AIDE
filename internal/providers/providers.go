@@ -259,6 +259,9 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 			if activity := toolActivity(driverID, sc.Bytes()); activity != "" {
 				emit("activity", activity)
 			}
+			if thought := thinkingEvent(driverID, sc.Bytes()); thought != "" {
+				emit("thinking", thought)
+			}
 			line = assistantEvent(driverID, sc.Bytes())
 			if line == "" {
 				continue
@@ -452,6 +455,30 @@ func toolActivity(provider string, data []byte) string {
 				return "MCP tool completed"
 			}
 		}
+	}
+	return ""
+}
+
+func thinkingEvent(provider string, data []byte) string {
+	var event struct {
+		Type string `json:"type"`
+		Item struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"item"`
+		Part struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"part"`
+	}
+	if json.Unmarshal(data, &event) != nil {
+		return ""
+	}
+	if provider == "opencode" && event.Type == "reasoning" && event.Part.Text != "" {
+		return event.Part.Text + "\n"
+	}
+	if provider == "codex" && event.Type == "item.completed" && event.Item.Type == "reasoning" && event.Item.Text != "" {
+		return event.Item.Text + "\n"
 	}
 	return ""
 }

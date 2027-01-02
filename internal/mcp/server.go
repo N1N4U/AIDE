@@ -233,6 +233,10 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		}
 		nodes, _ := contextgit.ListNodes(s.root)
 		_, _ = lean.WriteIndexAndNodes(s.root, nodes)
+		if meta, merr := codespace.ReadMeta(s.root); merr == nil {
+			eff, _ := rules.Load(s.root)
+			_, _ = lean.BuildSnapshot(s.root, meta, eff.Body, "", nodes)
+		}
 		return toJSON(rep), false
 
 	case "aide_get_node":
@@ -298,6 +302,10 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		}
 		nodes, _ := contextgit.ListNodes(s.root)
 		_, _ = lean.WriteIndexAndNodes(s.root, nodes)
+		if meta, merr := codespace.ReadMeta(s.root); merr == nil {
+			eff, _ := rules.Load(s.root)
+			_, _ = lean.BuildSnapshot(s.root, meta, eff.Body, "", nodes)
+		}
 		return toJSON(cp), false
 
 	case "aide_rules":

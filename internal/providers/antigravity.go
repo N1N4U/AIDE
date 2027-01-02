@@ -46,6 +46,7 @@ type ACPSelection struct {
 	Env          []string
 	OnSession    func(string)
 	OnActivity   func(string)
+	OnThinking   func(string)
 }
 
 // RunAntigravity uses the official local agy runtime and ACP v1 over stdio.
@@ -117,6 +118,8 @@ func runACP(ctx context.Context, out io.Reader, in io.Writer, dir, prompt string
 				if forward && json.Unmarshal(msg.Params, &event) == nil {
 					if event.Update.SessionUpdate == "agent_message_chunk" && event.Update.Content.Type == "text" {
 						onText(event.Update.Content.Text)
+					} else if selection.OnThinking != nil && event.Update.SessionUpdate == "agent_thought_chunk" && event.Update.Content.Type == "text" {
+						selection.OnThinking(event.Update.Content.Text)
 					} else if selection.OnActivity != nil && (event.Update.SessionUpdate == "tool_call" || event.Update.SessionUpdate == "tool_call_update") {
 						title := strings.TrimSpace(event.Update.Title)
 						if title != "" && (event.Update.SessionUpdate == "tool_call" || event.Update.Status == "completed" || event.Update.Status == "failed") {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type runningTurn struct {
 	mu         sync.Mutex
 	cancel     context.CancelFunc
 	text       strings.Builder
+	thinking   strings.Builder
 	permission *pendingPermission
 	activity   []string
 }
@@ -113,6 +115,7 @@ func (s *Service) CancelThreadTurn(dir, thread string) {
 
 type ChatMessage struct {
 	Activity    []string `json:"activity,omitempty"`
+	Thinking    string   `json:"thinking,omitempty"`
 	Attachments []string `json:"attachments,omitempty"`
 	ID          string   `json:"id"`
 	Role        string   `json:"role"`
@@ -269,34 +272,40 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			addNodeID(nid)
 		}
 		if pHandoffPath, herr := threadPath(parentID, "handoff.md"); herr == nil {
-			if hd, rerr := root.ReadFile(pHandoffPath); rerr == nil && len(hd) > 0 && len(hd) <= 6000 {
+			if hd, rerr := root.ReadFile(pHandoffPath); rerr == nil && len(hd) > 0 {
+				if len(hd) > 6000 {
+					hd = append(hd[:5980], []byte("\n…[truncated]")...)
+				}
 				fmt.Fprintf(&input, "\n\nInherited parent thread handoff (%s)\n%s", pMeta.Title, hd)
 			}
 		}
 		if pMsgs, merr := s.LoadThreadMessages(dir, parentID); merr == nil && len(pMsgs) > 0 {
-			startP := len(pMsgs)
-			for pBudget := 6000; startP > 0; {
-				pBudget -= len(pMsgs[startP-1].Text)
-				if pBudget < 0 {
-					break
+			pBudget := 6000
+			var picked []ChatMessage
+			for i := len(pMsgs) - 1; i >= 0 && pBudget > 0; i-- {
+				msg := pMsgs[i]
+				if len(msg.Text) > pBudget {
+					// Skip oversized single message so earlier concise messages still inherit.
+					continue
 				}
-				startP--
+				pBudget -= len(msg.Text)
+				picked = append(picked, msg)
 			}
-			if startP < len(pMsgs) {
+			if len(picked) > 0 {
 				fmt.Fprintf(&input, "\n\nInherited parent thread context (%s)", pMeta.Title)
-				for _, pm := range pMsgs[startP:] {
-					fmt.Fprintf(&input, "\n[%s] %s", pm.Role, pm.Text)
+				for i := len(picked) - 1; i >= 0; i-- {
+					fmt.Fprintf(&input, "\n[%s] %s", picked[i].Role, picked[i].Text)
 				}
 			}
 		}
 		parentID = pMeta.ParentID
 	}
-	// Auto-populate ActiveNodes from workspace drift and prompt keywords so node bodies
-	// reach the prompt even when ActiveNodes was not manually set on the thread.
+	// Auto-populate ActiveNodes from workspace drift (including Deleted) and prompt
+	// mentions of node ID, filenames, or symbols so node bodies reach the prompt.
 	if allNodes, nerr := contextgit.ListNodes(dir); nerr == nil && len(allNodes) > 0 {
 		driftFiles := map[string]bool{}
 		if dr, derr := contextgit.DetectDrift(dir); derr == nil {
-			for _, f := range append(append([]string(nil), dr.Added...), dr.Modified...) {
+			for _, f := range append(append(append([]string(nil), dr.Added...), dr.Modified...), dr.Deleted...) {
 				driftFiles[f] = true
 			}
 		}
@@ -306,11 +315,28 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			if len(n.ID) >= 3 && strings.Contains(promptLower, strings.ToLower(n.ID)) {
 				matched = true
 			}
-			if !matched {
-				for _, nf := range n.Files {
-					if driftFiles[nf] {
-						matched = true
-						break
+			for _, nf := range n.Files {
+				if driftFiles[nf] {
+					matched = true
+					break
+				}
+				base := strings.ToLower(filepath.Base(nf))
+				if len(base) >= 4 && (strings.Contains(promptLower, strings.ToLower(nf)) || strings.Contains(promptLower, base)) {
+					matched = true
+					break
+				}
+			}
+			if !matched && strings.Contains(n.Body, "Symbols:") {
+				for _, line := range strings.Split(n.Body, "\n") {
+					if !strings.Contains(line, "Symbols:") {
+						continue
+					}
+					for _, sym := range strings.Split(strings.TrimPrefix(strings.TrimSpace(line), "- Symbols:"), ",") {
+						clean := strings.ToLower(strings.Trim(strings.TrimSpace(sym), "`"))
+						if len(clean) >= 4 && strings.Contains(promptLower, clean) {
+							matched = true
+							break
+						}
 					}
 				}
 			}
@@ -445,6 +471,13 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 				}
 				active.mu.Unlock()
 			},
+			OnThinking: func(thought string) {
+				active.mu.Lock()
+				if active.thinking.Len() < 16000 {
+					active.thinking.WriteString(thought)
+				}
+				active.mu.Unlock()
+			},
 		}
 		if hasProviderInst {
 			selection.BinaryPath = providerInst.BinaryPath
@@ -486,9 +519,15 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		_, err = providers.RunPrompt(ctx, provider, dir, role, input.String(), func(event providers.CanonicalEvent) {
 			if event.Type == "text_delta" {
 				onText(event.Text)
+			} else if event.Type == "thinking" {
+				active.mu.Lock()
+				if active.thinking.Len() < 16000 {
+					active.thinking.WriteString(event.Text)
+				}
+				active.mu.Unlock()
 			} else if event.Type == "activity" {
 				active.mu.Lock()
-				if len(active.activity) < 60 {
+				if len(active.activity) < 80 {
 					active.activity = append(active.activity, event.Text)
 				}
 				active.mu.Unlock()
@@ -520,9 +559,10 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	}
 	active.mu.Lock()
 	output := active.text.String()
+	thinking := strings.TrimSpace(active.thinking.String())
 	activity := append([]string(nil), active.activity...)
 	active.mu.Unlock()
-	assistant := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "assistant", Text: output, Activity: activity, Time: now.Format("15:04"), Provider: provider}
+	assistant := ChatMessage{ID: fmt.Sprint(now.UnixNano()), Role: "assistant", Text: output, Thinking: thinking, Activity: activity, Time: now.Format("15:04"), Provider: provider}
 	if err := encoder.Encode(assistant); err != nil {
 		return result, err
 	}
@@ -537,33 +577,36 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		result.Warning = strings.TrimSpace(result.Warning + " Automatic checkpoint skipped: " + baselineErr.Error())
 	} else {
 		drift, err := contextgit.DetectDrift(dir)
-		var cpID string
 		var changed []string
-		if err == nil && len(drift.Added)+len(drift.Modified)+len(drift.Deleted) > 0 {
-			changed = append(append([]string(nil), drift.Added...), drift.Modified...)
-			cp, cerr := s.Checkpoint(dir, "Workspace changes observed during "+provider+"/"+role+" turn", nil)
-			err = cerr
-			if cerr == nil {
-				cpID = cp.ID
-			}
+		if err == nil {
+			changed = append(append(append([]string(nil), drift.Added...), drift.Modified...), drift.Deleted...)
 		}
-		if err != nil {
-			result.Warning = strings.TrimSpace(result.Warning + " Checkpoint failed: " + err.Error())
-		}
-		// Enforce rules gate on normal chat turns when strict: true is configured.
+		blockCheckpoint := false
+		// Enforce rules gate BEFORE checkpointing when strict: true is configured.
 		if eff, rerr := rules.Load(dir); rerr == nil && eff.Strict && len(changed) > 0 {
-			stage := role
-			if stage == "" {
-				stage = "code"
+			stage := mapRoleToGateStage(role)
+			var exitPtr *int
+			if (stage == "build" || stage == "fix" || stage == "test") && eff.BuildCmd != "" {
+				if sr, serr := s.RunShellCommand(dir, eff.BuildCmd); serr == nil {
+					code := sr.ExitCode
+					exitPtr = &code
+				}
 			}
 			gate := rules.VerifyGate(eff, stage, rules.GateEvidence{
 				Summary:      output,
 				ChangedFiles: changed,
-				CheckpointID: cpID,
+				ExitCode:     exitPtr,
 			})
 			if !gate.Passed {
-				result.Warning = strings.TrimSpace(result.Warning + " Rules gate (" + stage + "): " + gate.Message)
+				blockCheckpoint = true
+				result.Warning = strings.TrimSpace(result.Warning + " Rules gate blocked checkpoint (" + stage + "): " + gate.Message)
 			}
+		}
+		if !blockCheckpoint && err == nil && len(changed) > 0 {
+			_, err = s.Checkpoint(dir, "Workspace changes observed during "+provider+"/"+role+" turn", nil)
+		}
+		if err != nil {
+			result.Warning = strings.TrimSpace(result.Warning + " Checkpoint failed: " + err.Error())
 		}
 	}
 	return result, nil
@@ -583,6 +626,23 @@ func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.Thre
 		}
 	}
 	return contextgit.CreateChildThread(dir, id, "New Thread", parent, nil)
+}
+
+func mapRoleToGateStage(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "", "coder", "builder", "implementer":
+		return "code"
+	case "researcher":
+		return "research"
+	case "architect", "planner":
+		return "plan"
+	case "fixer", "debugger":
+		return "fix"
+	case "tester":
+		return "test"
+	default:
+		return strings.ToLower(strings.TrimSpace(role))
+	}
 }
 
 func autoApproveOption(mode string, req providers.PermissionRequest) string {

@@ -71,7 +71,7 @@ type StatusResp = {
   rules: { workflow: string; strict: boolean; pipeline?: string[]; body: string };
 };
 
-type ChatMsg = { activity?: string[]; attachments?: string[]; id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
+type ChatMsg = { activity?: string[]; thinking?: string; attachments?: string[]; id: string; role: 'user' | 'assistant'; text: string; provider?: string; agentRole?: string; time: string };
 type OpenTab = { untitled?: boolean; path: string; content: string; original: string };
 type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode[] };
 type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
@@ -156,7 +156,7 @@ const state = {
   settingsTab: 'general' as 'general' | 'about' | 'environments' | 'console' | 'notifications' | 'keybindings' | 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updating: '',
   updateInfo: null as UpdateResult | null,
-  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean; thread?: string; dir?: string; root?: boolean }
+  ctxMenu: null as null | { x: number; y: number; path: string; isDir: boolean; codespace?: boolean; thread?: string; dir?: string; root?: boolean; tab?: string }
 };
 
 function esc(s: string): string {
@@ -270,8 +270,12 @@ function renderActivityLine(item: string): string {
   const escaped = esc(item);
   return escaped
     .replace(/^((?:Run|Ran|Bash|Shell|Exec|Failed:)\s+)/, '<span class="act-cmd">$1</span>')
-    .replace(/(\+\d+)/g, '<span class="act-add">$1</span>')
-    .replace(/(-\d+)/g, '<span class="act-del">$1</span>');
+    .replace(/\(([^()]*)\)$/, (_full, inner: string) => {
+      const styled = inner
+        .replace(/\+(\d+)/g, '<span class="act-add">+$1</span>')
+        .replace(/-(\d+)/g, '<span class="act-del">-$1</span>');
+      return `(${styled})`;
+    });
 }
 
 function driverCatalogKey(id: string): string {
@@ -787,6 +791,7 @@ function renderChatPane(): string {
               <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
               <span>${esc(m.time)}</span>
             </div>
+            ${m.thinking ? `<details class="turn-thinking"><summary>Thinking</summary><div class="turn-thinking-body">${esc(m.thinking)}</div></details>` : ''}
             ${m.activity?.length ? `<details class="turn-activity"><summary>Activity (${m.activity.length})</summary><div class="turn-activity-list">${m.activity.map(item => `<div class="turn-activity-item">${renderActivityLine(item)}</div>`).join('')}</div></details>` : ''}
             <div class="msg-bubble markdown">${m.provider === 'codex' && /Current user request|Reading additional input from stdin/.test(m.text) && /approval request failed|tokens used/.test(m.text) ? `<details><summary>Older Codex CLI transcript</summary>${renderMarkdown(m.text)}</details>` : renderMarkdown(m.text)}</div>
           </div>
@@ -981,7 +986,7 @@ function renderCodeEditorStack(): string {
             const name = t.path.split('/').pop() || t.path;
             const dirty = t.content !== t.original;
             return `
-              <div class="editor-tab ${t.path === state.activeFile ? 'is-active' : ''}" data-switch-tab="${esc(t.path)}">
+              <div class="editor-tab ${t.path === state.activeFile ? 'is-active' : ''}" data-switch-tab="${esc(t.path)}" data-ctx-tab="${esc(t.path)}">
                 <span>${esc(name)}${dirty ? ' •' : ''}</span>
                 <button class="icon-btn sm" data-close-tab="${esc(t.path)}" style="width:16px;height:16px">${icons.close}</button>
               </div>
@@ -1327,6 +1332,23 @@ function renderContextMenu(): string {
     </div>`;
   }
   if (m.codespace) return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px"><button class="ctx-item" data-ctx-action="remove-codespace">Remove from AIDE</button></div>`;
+  if (m.tab !== undefined) {
+    const idx = state.openTabs.findIndex(t => t.path === m.tab);
+    const hasRight = idx >= 0 && idx < state.openTabs.length - 1;
+    return `<div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
+      <button class="ctx-item" data-ctx-action="tab-close">Close</button>
+      <button class="ctx-item" data-ctx-action="tab-close-others">Close Others</button>
+      <button class="ctx-item" data-ctx-action="tab-close-right" ${hasRight ? '' : 'disabled style="opacity:.4;pointer-events:none"'}>Close to the Right</button>
+      <button class="ctx-item" data-ctx-action="tab-close-saved">Close Saved</button>
+      <button class="ctx-item" data-ctx-action="tab-close-all">Close All</button>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" data-ctx-action="copy-abs-path">Copy Path</button>
+      <button class="ctx-item" data-ctx-action="copypath">Copy Relative Path</button>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" data-ctx-action="mention">Add File to Chat</button>
+      <button class="ctx-item" data-ctx-action="reveal">Reveal in File Explorer</button>
+    </div>`;
+  }
   const hasClip = !!state.explorerClip;
   return `
     <div class="ctx-menu" style="left:${m.x}px;top:${m.y}px" id="ctx-menu">
@@ -2252,7 +2274,7 @@ function bindEvents(root: HTMLElement) {
   }, { signal: bindings?.signal });
 
   const openContext = (event: MouseEvent) => {
-    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs], [data-ctx-root]');
+    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-ctx-tab], [data-ctx-file], [data-ctx-dir], [data-select-thread], [data-select-cs], [data-ctx-root]');
     if (!target) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2260,11 +2282,12 @@ function bindEvents(root: HTMLElement) {
     const separator = locator?.lastIndexOf('::') ?? -1;
     state.ctxMenu = {
       x: Math.max(0, Math.min(event.clientX, window.innerWidth - 200)),
-      y: Math.max(0, Math.min(event.clientY, window.innerHeight - ((locator && !locator.endsWith("::default")) ? 290 : 200))),
-      path: target.dataset.ctxDir ?? target.dataset.ctxFile ?? target.dataset.selectCs ?? '',
+      y: Math.max(0, Math.min(event.clientY, window.innerHeight - (target.dataset.ctxTab !== undefined ? 320 : (locator && !locator.endsWith("::default")) ? 290 : 200))),
+      path: target.dataset.ctxTab ?? target.dataset.ctxDir ?? target.dataset.ctxFile ?? target.dataset.selectCs ?? '',
       isDir: target.dataset.ctxDir !== undefined || target.hasAttribute('data-ctx-root'),
       root: target.hasAttribute('data-ctx-root'),
       codespace: target.dataset.selectCs !== undefined,
+      tab: target.dataset.ctxTab,
       thread: locator?.slice(separator + 2),
       dir: locator?.slice(0, separator),
     };
@@ -2304,6 +2327,29 @@ function bindEvents(root: HTMLElement) {
           }
         }
         if (act === 'branch-thread' && target.dir) await createThread(target.dir, target.thread || '');
+        if (act === 'tab-close' && target.tab !== undefined) {
+          state.openTabs = state.openTabs.filter(t => t.path !== target.tab);
+          if (state.activeFile === target.tab) state.activeFile = state.openTabs[0]?.path || '';
+        }
+        if (act === 'tab-close-others' && target.tab !== undefined) {
+          state.openTabs = state.openTabs.filter(t => t.path === target.tab);
+          state.activeFile = target.tab;
+        }
+        if (act === 'tab-close-right' && target.tab !== undefined) {
+          const i = state.openTabs.findIndex(t => t.path === target.tab);
+          if (i >= 0) {
+            state.openTabs = state.openTabs.slice(0, i + 1);
+            if (!state.openTabs.some(t => t.path === state.activeFile)) state.activeFile = target.tab;
+          }
+        }
+        if (act === 'tab-close-saved') {
+          state.openTabs = state.openTabs.filter(t => t.content !== t.original);
+          if (!state.openTabs.some(t => t.path === state.activeFile)) state.activeFile = state.openTabs[0]?.path || '';
+        }
+        if (act === 'tab-close-all') {
+          state.openTabs = [];
+          state.activeFile = '';
+        }
         if (act === 'open') await openFile(target.path);
         if (act === 'folder-terminal') openTerminalTab(target.path || '.');
         if (act === 'mention') {

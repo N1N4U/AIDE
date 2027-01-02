@@ -229,13 +229,13 @@ func Init(root string, name string, reg *Registry) (Meta, error) {
 			return Meta{}, err
 		}
 	}
-	_ = ensureAgentsStub(absRoot, m.Name)
+	_ = EnsureAgentsStub(absRoot, m.Name)
 	return m, nil
 }
 
-// ensureAgentsStub writes a compact AGENTS.md guide (only if missing) so standalone
+// EnsureAgentsStub writes a compact AGENTS.md guide (only if missing) so standalone
 // AI CLIs opened in this folder automatically discover AIDE's .ai/ context.
-func ensureAgentsStub(absRoot, name string) error {
+func EnsureAgentsStub(absRoot, name string) error {
 	p := filepath.Join(absRoot, "AGENTS.md")
 	if _, err := os.Stat(p); err == nil {
 		return nil
