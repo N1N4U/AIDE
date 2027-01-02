@@ -24,7 +24,9 @@ type CodespaceEntry = { id: string; name: string; path: string; updated_at: stri
 type GraphNode = { id: string; status: string; files?: string[]; edges_out?: string[]; last_checkpoint?: string; body: string };
 type CommitRecord = { id: string; message: string; git_sha?: string; created_at: string; modified?: string[]; added?: string[]; deleted?: string[] };
 type ThreadMeta = { pinned?: boolean; unread?: boolean; archived?: boolean; deleted?: boolean; retitle?: boolean; id: string; title: string; parent_id?: string; active_nodes?: string[] };
-type ProviderInfo = { id: string; name: string; binary: string; installed: boolean; version?: string };
+type ProviderInfo = { id: string; name: string; binary: string; installed: boolean; version?: string; supports_resume?: boolean; supports_approvals?: boolean; supports_catalog?: boolean; supports_effort?: boolean; supports_permissions?: boolean };
+type StageState = { stage: string; role?: string; provider?: string; status: string; summary?: string; tokens_est?: number };
+type PipelineResult = { workflow: string; strict: boolean; passed: boolean; stopped_at?: string; stages: StageState[]; checkpoint_id?: string; raw_tokens_est: number; lean_tokens_est: number };
 type RoleConfig = { role: string; provider: string; model?: string; notes?: string };
 type ShellResult = { command: string; exit_code: number; output: string; fts_ref?: string };
 type UpdateResult = { current_version: string; latest_version: string; update_available: boolean; download_url?: string; notes?: string };
@@ -102,6 +104,10 @@ const state = {
   openTabs: [] as OpenTab[],
   activeFile: '',
   rulesRaw: '',
+  workflowStages: [] as StageState[],
+  pipelineRunning: false,
+  pipelineGoal: '',
+  pipelineTokens: null as null | { raw: number; lean: number },
   snapshot: '',
   providers: [] as ProviderInfo[],
   roles: [] as RoleConfig[],
@@ -688,6 +694,7 @@ function renderChatSidePane(code = false): string {
         <div class="row">
           <span class="faint" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.05em">index.toon</span>
           <span class="spacer"></span>
+          <button class="ds-btn ds-btn-sm" id="btn-auto-index">Auto-Index</button>
           <button class="ds-btn ds-btn-sm" id="btn-build-snapshot">Snapshot</button>
         </div>
         <pre class="code-block">${esc(state.status?.index_toon || 'nodes[0]{id,status,files,deps,checkpoint}:')}</pre>
@@ -732,7 +739,24 @@ function renderChatSidePane(code = false): string {
           <span class="spacer"></span>
           <button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-save-rules">Save</button>
         </div>
-        <textarea class="code-block" id="rules-editor" style="flex:1;min-height:300px;resize:none">${esc(state.rulesRaw)}</textarea>
+        <textarea class="code-block" id="rules-editor" style="flex:1;min-height:180px;resize:none">${esc(state.rulesRaw)}</textarea>
+        <div class="ds-tile">
+          <div class="row"><b>Role Pipeline</b><span class="spacer"></span>${state.pipelineTokens ? `<span class="ds-badge ds-badge-green">lean ${state.pipelineTokens.lean} / ~${state.pipelineTokens.raw} tok</span>` : ''}</div>
+          <div class="row">
+            <input class="ds-input" id="pipeline-goal" value="${esc(state.pipelineGoal)}" placeholder="Goal for research → plan → code → build…" />
+            <button class="ds-btn ds-btn-primary ds-btn-sm" id="btn-run-pipeline" ${state.pipelineRunning ? 'disabled' : ''}>${state.pipelineRunning ? 'Running…' : 'Run'}</button>
+          </div>
+          ${state.workflowStages.map(st => `
+            <div class="row" style="font-size:11.5px;border-top:1px solid var(--ds-divider);padding-top:5px">
+              <span class="ds-badge ${st.status === 'pass' ? 'ds-badge-green' : st.status === 'fail' ? 'ds-badge-red' : st.status === 'warn' ? 'ds-badge-amber' : ''}">${esc(st.status)}</span>
+              <b>${esc(st.stage)}</b>
+              <span class="faint">${esc(st.provider || st.role || '')}</span>
+              <span class="spacer"></span>
+              ${st.tokens_est ? `<span class="faint mono">${st.tokens_est}t</span>` : ''}
+            </div>
+            ${st.summary ? `<div class="muted" style="font-size:11px;padding-left:2px">${esc(st.summary.slice(0, 140))}</div>` : ''}
+          `).join('')}
+        </div>
       </div>
     `;
   }
@@ -856,7 +880,7 @@ function renderModal(): string {
     sBody = `<div class="row"><h3>${addingProviders ? 'Available providers' : 'Configured providers'}</h3><span class="spacer"></span><button class="ds-btn" id="add-provider">${addingProviders ? 'Back to configured' : `+ Add provider${readyUnconfiguredCount ? ` (${readyUnconfiguredCount})` : ''}`}</button></div>
       <div class="provider-settings">
         <nav aria-label="Provider list">${providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Runtime detected' : 'Missing'}</small></button>`).join('')}</nav>
-        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in with the provider's CLI before enabling it.</p><div class="row">${selected.installed ? `<button class="ds-btn" data-toggle-provider="${esc(selected.id)}">${configuredProviders.has(selected.id) ? 'Disconnect' : 'Enable local runtime'}</button><button class="ds-btn" data-reload-models="${esc(selected.id)}">Check model catalog</button>` : '<p>Install the vendor CLI on PATH, then refresh.</p>'}${selected.id !== 'antigravity' && (!selected.installed || installedByAide.has(selected.id)) ? `<button class="ds-btn" data-install-provider="${esc(selected.id)}" ${providerPackageBusy ? 'disabled' : ''}>${providerPackageBusy === selected.id ? 'Working...' : selected.installed ? 'Update via npm' : 'Install via npm'}</button>` : ''}<button class="ds-btn" id="rescan-providers">Refresh runtimes</button></div>${['claude', 'gemini'].includes(selected.id) && selected.installed ? `<label class="theme-row">Model IDs <input class="ds-input" id="custom-provider-models" data-provider="${esc(selected.id)}" value="${esc((customModels[selected.id] || []).join(', '))}" placeholder="Comma-separated model IDs"></label>` : ''}
+        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code><div class="row" style="flex-wrap:wrap;margin-top:6px">${selected.supports_resume ? '<span class="ds-badge ds-badge-green">Resume</span>' : ''}${selected.supports_approvals ? '<span class="ds-badge ds-badge-green">Live Approvals</span>' : ''}${selected.supports_catalog ? '<span class="ds-badge">Catalog</span>' : ''}${selected.supports_effort ? '<span class="ds-badge">Effort</span>' : ''}${selected.supports_permissions ? '<span class="ds-badge">Permissions</span>' : ''}</div>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in with the provider's CLI before enabling it.</p><div class="row">${selected.installed ? `<button class="ds-btn" data-toggle-provider="${esc(selected.id)}">${configuredProviders.has(selected.id) ? 'Disconnect' : 'Enable local runtime'}</button><button class="ds-btn" data-reload-models="${esc(selected.id)}">Check model catalog</button>` : '<p>Install the vendor CLI on PATH, then refresh.</p>'}${selected.id !== 'antigravity' && (!selected.installed || installedByAide.has(selected.id)) ? `<button class="ds-btn" data-install-provider="${esc(selected.id)}" ${providerPackageBusy ? 'disabled' : ''}>${providerPackageBusy === selected.id ? 'Working...' : selected.installed ? 'Update via npm' : 'Install via npm'}</button>` : ''}<button class="ds-btn" id="rescan-providers">Refresh runtimes</button></div>${['claude', 'gemini'].includes(selected.id) && selected.installed ? `<label class="theme-row">Model IDs <input class="ds-input" id="custom-provider-models" data-provider="${esc(selected.id)}" value="${esc((customModels[selected.id] || []).join(', '))}" placeholder="Comma-separated model IDs"></label>` : ''}
         <p class="muted">${esc(catalogState[selected.id] || (catalogs[selected.id] ? catalogs[selected.id].models.length + ' models available' : ''))}</p>` : 'No providers configured. Use Add provider to set one up.'}</section>
       </div>
       <p class="muted">Antigravity uses the local agy ACP runtime. Sign in with agy login.</p>`;
@@ -1379,6 +1403,30 @@ function bindEvents(root: HTMLElement) {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');
     state.sideTab = 'graph';
     render();
+  }, { signal: bindings?.signal });
+  root.querySelector('#btn-auto-index')?.addEventListener('click', async () => {
+    if (!state.activeDir) return;
+    try {
+      const rep = await call<{ nodes_created: number; nodes_updated: number; edges_added: number; files_scanned: number }>('AutoIndexGraph', state.activeDir);
+      toast(`Indexed ${rep.files_scanned} files → ${rep.nodes_created} new, ${rep.nodes_updated} updated, ${rep.edges_added} edges`);
+      await refreshAll();
+    } catch (error) { toast(String(error), 'error'); }
+  }, { signal: bindings?.signal });
+  root.querySelector('#pipeline-goal')?.addEventListener('input', (e) => {
+    state.pipelineGoal = (e.target as HTMLInputElement).value;
+  }, { signal: bindings?.signal });
+  root.querySelector('#btn-run-pipeline')?.addEventListener('click', async () => {
+    if (!state.activeDir || !state.pipelineGoal.trim() || state.pipelineRunning) return;
+    state.pipelineRunning = true;
+    render();
+    try {
+      const res = await call<PipelineResult>('RunWorkflowPipeline', state.activeDir, state.activeThreadId || 'default', state.pipelineGoal.trim(), state.selectedProvider);
+      state.workflowStages = res.stages || [];
+      state.pipelineTokens = { raw: res.raw_tokens_est, lean: res.lean_tokens_est };
+      toast(res.passed ? `Pipeline passed (${res.stages.length} stages)` : `Pipeline halted at gate: ${res.stopped_at}`, res.passed ? 'info' : 'error');
+      await refreshAll();
+    } catch (error) { toast(String(error), 'error'); }
+    finally { state.pipelineRunning = false; render(); }
   }, { signal: bindings?.signal });
   root.querySelector('#btn-build-snapshot')?.addEventListener('click', async () => {
     state.snapshot = await call<string>('BuildSnapshot', state.activeDir, 'code');

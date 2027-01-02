@@ -84,8 +84,17 @@ func DiscoverModels(provider string) (Catalog, error) {
 			return Catalog{}, errors.New("provider returned no models")
 		}
 		return out, nil
-	case "claude", "gemini":
-		return Catalog{Models: []Model{}}, nil
+	case "claude":
+		return Catalog{Models: []Model{
+			{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Efforts: []string{"low", "medium", "high"}},
+			{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Efforts: []string{"low", "medium", "high"}},
+			{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"},
+		}}, nil
+	case "gemini":
+		return Catalog{Models: []Model{
+			{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", Efforts: []string{"low", "medium", "high"}},
+			{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash"},
+		}}, nil
 	default:
 		return Catalog{}, errors.New("unknown provider")
 	}

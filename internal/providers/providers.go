@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,13 +17,18 @@ import (
 
 // Info describes a detected official local AI CLI on PATH (clean-room BYOS pattern).
 type Info struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Binary    string `json:"binary"`
-	Installed bool   `json:"installed"`
-	Path      string `json:"path,omitempty"`
-	Version   string `json:"version,omitempty"`
-	Protocol  string `json:"protocol"` // cli | acp
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Binary              string `json:"binary"`
+	Installed           bool   `json:"installed"`
+	Path                string `json:"path,omitempty"`
+	Version             string `json:"version,omitempty"`
+	Protocol            string `json:"protocol"` // cli | acp
+	SupportsResume      bool   `json:"supports_resume"`
+	SupportsApprovals   bool   `json:"supports_approvals"`
+	SupportsCatalog     bool   `json:"supports_catalog"`
+	SupportsEffort      bool   `json:"supports_effort"`
+	SupportsPermissions bool   `json:"supports_permissions"`
 }
 
 // CanonicalEvent is AIDE's provider-agnostic event format.
@@ -36,19 +43,24 @@ type CanonicalEvent struct {
 
 // KnownProviders defines official unmodified CLIs AIDE can spawn locally.
 var KnownProviders = []Info{
-	{ID: "antigravity", Name: "Antigravity", Binary: "agy", Protocol: "acp"},
-	{ID: "claude", Name: "Claude Code", Binary: "claude", Protocol: "cli"},
-	{ID: "codex", Name: "OpenAI Codex CLI", Binary: "codex", Protocol: "cli"},
-	{ID: "opencode", Name: "OpenCode", Binary: "opencode", Protocol: "cli"},
-	{ID: "gemini", Name: "Gemini CLI", Binary: "gemini", Protocol: "cli"},
+	{ID: "antigravity", Name: "Antigravity", Binary: "agy", Protocol: "acp", SupportsResume: true, SupportsApprovals: true, SupportsCatalog: true, SupportsEffort: true, SupportsPermissions: true},
+	{ID: "claude", Name: "Claude Code", Binary: "claude", Protocol: "cli", SupportsCatalog: true, SupportsEffort: true, SupportsPermissions: true},
+	{ID: "codex", Name: "OpenAI Codex CLI", Binary: "codex", Protocol: "cli", SupportsCatalog: true, SupportsEffort: true, SupportsPermissions: true},
+	{ID: "opencode", Name: "OpenCode", Binary: "opencode", Protocol: "cli", SupportsCatalog: true, SupportsEffort: false, SupportsPermissions: false},
+	{ID: "gemini", Name: "Gemini CLI", Binary: "gemini", Protocol: "cli", SupportsCatalog: true, SupportsEffort: true, SupportsPermissions: true},
 }
 
-// DetectAll checks which official unmodified CLIs are installed on PATH.
+// DetectAll checks which official unmodified CLIs are installed on PATH
+// (with safe well-known Windows install path fallbacks if PATH is stale).
 func DetectAll() []Info {
 	out := make([]Info, 0, len(KnownProviders))
 	for _, p := range KnownProviders {
 		info := p
-		if lp, err := exec.LookPath(p.Binary); err == nil {
+		lp, err := exec.LookPath(p.Binary)
+		if err != nil {
+			lp = fallbackBinaryPath(p.ID)
+		}
+		if lp != "" {
 			info.Installed = true
 			info.Path = lp
 			info.Version = probeVersion(lp)
@@ -56,6 +68,23 @@ func DetectAll() []Info {
 		out = append(out, info)
 	}
 	return out
+}
+
+func fallbackBinaryPath(id string) string {
+	local := os.Getenv("LOCALAPPDATA")
+	if local == "" {
+		return ""
+	}
+	candidates := map[string][]string{
+		"codex":       {filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe")},
+		"antigravity": {filepath.Join(local, "agy", "bin", "agy.exe")},
+	}[id]
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
 }
 
 func probeVersion(binary string) string {
@@ -110,16 +139,27 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	if err != nil {
 		return "", err
 	}
-	model, effort := "", ""
+	model, effort, permMode := "", "", ""
 	if len(selection) > 0 {
 		model = strings.TrimSpace(selection[0])
 	}
 	if len(selection) > 1 {
 		effort = selection[1]
 	}
+	if len(selection) > 2 {
+		permMode = selection[2]
+	}
 	switch providerID {
 	case "codex":
 		args = []string{"exec", "--json", "--skip-git-repo-check"}
+		switch permMode {
+		case "full_access":
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		case "auto_accept_edits", "auto":
+			args = append(args, "--full-auto")
+		default:
+			args = append(args, "--sandbox", "read-only")
+		}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
@@ -138,7 +178,21 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 			args = append(args, "--model", model)
 		}
 		args = append(args, "--", prompt)
-	case "claude", "gemini":
+	case "claude":
+		if permMode == "full_access" {
+			args = append([]string{"--dangerously-skip-permissions"}, args...)
+		} else if permMode == "auto_accept_edits" || permMode == "auto" {
+			args = append([]string{"--permission-mode", "acceptEdits"}, args...)
+		}
+		if model != "" {
+			args = append([]string{"--model", model}, args...)
+		}
+	case "gemini":
+		if permMode == "full_access" {
+			args = append([]string{"--approval-mode", "yolo"}, args...)
+		} else if permMode == "auto_accept_edits" || permMode == "auto" {
+			args = append([]string{"--approval-mode", "auto_edit"}, args...)
+		}
 		if model != "" {
 			args = append([]string{"--model", model}, args...)
 		}

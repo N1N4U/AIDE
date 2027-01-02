@@ -87,6 +87,13 @@ func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
 	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "checkpoints", "files.json")); os.IsNotExist(statErr) {
 		_, _ = contextgit.Checkpoint(dir, "initial baseline", nil)
 	}
+	// Auto-index Context Git graph on first open if no nodes exist yet.
+	if existingNodes, _ := contextgit.ListNodes(dir); len(existingNodes) == 0 {
+		if _, idxErr := contextgit.AutoIndex(dir); idxErr == nil {
+			nodes, _ := contextgit.ListNodes(dir)
+			_, _ = lean.WriteIndexAndNodes(dir, nodes)
+		}
+	}
 	return meta, ensureInitialThread(dir)
 }
 

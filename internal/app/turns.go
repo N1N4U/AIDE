@@ -13,6 +13,7 @@ import (
 
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/N1N4U/AIDE/internal/providers"
+	"github.com/N1N4U/AIDE/internal/router"
 	"github.com/N1N4U/AIDE/internal/settings"
 	"github.com/google/uuid"
 )
@@ -318,6 +319,31 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 
 	var antigravitySession string
 	sessionPath := ".ai/cache/" + thread + ".agy-session"
+	// True mid-thread handoff: when switching providers inside the same thread,
+	// auto-generate a fresh structured handoff.md packet before calling the new provider.
+	if last := len(history) - 1; last >= 0 {
+		prevProvider := ""
+		for i := last; i >= 0; i-- {
+			if history[i].Role == "assistant" && history[i].Provider != "" {
+				prevProvider = history[i].Provider
+				break
+			}
+		}
+		if prevProvider != "" && prevProvider != provider {
+			summaryGoal := prompt
+			if len(summaryGoal) > 200 {
+				summaryGoal = summaryGoal[:200] + "…"
+			}
+			nodes, _ := contextgit.ListNodes(dir)
+			nodeIDs := make([]string, 0, len(nodes))
+			for _, n := range nodes {
+				if len(nodeIDs) < 6 {
+					nodeIDs = append(nodeIDs, n.ID)
+				}
+			}
+			_, _ = router.BuildHandoff(dir, thread, summaryGoal, role, "Continue seamlessly from "+prevProvider, nodeIDs)
+		}
+	}
 	if provider == "antigravity" {
 		selection := providers.ACPSelection{Model: model, Effort: effort, OnSession: func(id string) {
 			antigravitySession = id
@@ -351,6 +377,10 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 			}
 		}, selection)
 	} else {
+		permMode := "supervised"
+		if cfg, cerr := settings.Load(); cerr == nil {
+			permMode = cfg.PermissionMode
+		}
 		_, err = providers.RunPrompt(ctx, provider, dir, role, input.String(), func(event providers.CanonicalEvent) {
 			if event.Type == "text_delta" {
 				onText(event.Text)
@@ -361,7 +391,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 				}
 				active.mu.Unlock()
 			}
-		}, model, effort)
+		}, model, effort, permMode)
 	}
 	if waitingTitle {
 		active.mu.Lock()

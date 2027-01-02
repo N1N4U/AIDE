@@ -120,6 +120,7 @@ func toolDefinitions() []map[string]any {
 		tool("aide_get_snapshot", "Rebuild and return the prefix-stable .ai/snapshot.md context doc.", map[string]any{
 			"stage": prop("string", "Optional active workflow stage"),
 		}),
+		tool("aide_index_graph", "Auto-scan workspace source files and populate .ai/graph/ nodes and dependency edges without overwriting notes.", map[string]any{}),
 		tool("aide_get_node", "Read a Context Graph node (.md + .toon) and include git diff if stale.", map[string]any{
 			"id": prop("string", "Node ID (e.g., auth, db)"),
 		}, "id"),
@@ -224,6 +225,15 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 			return err.Error(), true
 		}
 		return snap, false
+
+	case "aide_index_graph":
+		rep, err := contextgit.AutoIndex(s.root)
+		if err != nil {
+			return err.Error(), true
+		}
+		nodes, _ := contextgit.ListNodes(s.root)
+		_, _ = lean.WriteIndexAndNodes(s.root, nodes)
+		return toJSON(rep), false
 
 	case "aide_get_node":
 		var a struct {
