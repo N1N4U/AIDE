@@ -58,6 +58,8 @@ type ProviderInstanceView = ProviderInstance & {
 };
 type ProviderInstancesResp = { instances: ProviderInstanceView[]; checked_at: string; environment: string };
 type CachedCatalogsResp = { updated_at: string; catalogs: Record<string, ProviderCatalog> };
+type UsageWindow = { id: string; group?: string; kind: string; label: string; used_percent: number; left_percent: number; window_duration_mins?: number; resets_at?: string };
+type ProviderUsage = { instance_id: string; driver: string; display_name: string; available: boolean; plan?: string; message?: string; checked_at: string; windows?: UsageWindow[] };
 type StageState = { stage: string; role?: string; provider?: string; status: string; summary?: string; tokens_est?: number };
 type PipelineResult = { workflow: string; strict: boolean; passed: boolean; stopped_at?: string; stages: StageState[]; checkpoint_id?: string; raw_tokens_est: number; lean_tokens_est: number };
 type RoleConfig = { role: string; provider: string; model?: string; notes?: string };
@@ -152,7 +154,7 @@ const state = {
   messages: {} as Record<string, ChatMsg[]>,
   version: '0.2.0',
   statusText: 'Ready',
-  modal: null as null | 'codespace' | 'thread' | 'settings',
+  modal: null as null | 'codespace' | 'thread' | 'settings' | 'usage',
   settingsTab: 'general' as 'general' | 'about' | 'environments' | 'console' | 'notifications' | 'keybindings' | 'appearance' | 'providers' | 'rules' | 'plugins' | 'updates',
   updating: '',
   updateInfo: null as UpdateResult | null,
@@ -263,6 +265,58 @@ let startupUpdateRan = false;
 let forceScrollBottom = false;
 let addMenuOpen = false;
 let catalogsRefreshing = false;
+let usageData: ProviderUsage[] = [];
+let usageLoading = false;
+let usageFilter = 'all';
+const panelsByDir: Record<string, boolean> = (() => {
+  try { return JSON.parse(localStorage.getItem('aide.termByDir') || '{}'); } catch { return {}; }
+})();
+function isTerminalOpen(dir = state.activeDir): boolean {
+  if (!dir) return state.panels.show_terminal;
+  return Object.prototype.hasOwnProperty.call(panelsByDir, dir) ? panelsByDir[dir] : state.panels.show_terminal;
+}
+function toggleTerminalForActiveCodespace() {
+  if (!state.activeDir) {
+    state.panels.show_terminal = !state.panels.show_terminal;
+    void persistSettings();
+    return;
+  }
+  panelsByDir[state.activeDir] = !isTerminalOpen(state.activeDir);
+  localStorage.setItem('aide.termByDir', JSON.stringify(panelsByDir));
+}
+async function loadUsageLimits() {
+  if (usageLoading) return;
+  usageLoading = true;
+  render();
+  try {
+    usageData = (await call<ProviderUsage[]>('GetUsageLimits')) || [];
+  } catch (err) {
+    toast(String(err), 'error');
+  } finally {
+    usageLoading = false;
+    render();
+  }
+}
+function formatResetCountdown(iso?: string): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 'now';
+  const totalMins = Math.floor(ms / 60000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hrs = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return `${days}d ${hrs}h`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m`;
+}
+function pacePercent(w: UsageWindow): number | null {
+  if (!w.resets_at || !w.window_duration_mins) return null;
+  const totalMs = w.window_duration_mins * 60000;
+  const remainMs = Date.parse(w.resets_at) - Date.now();
+  if (!Number.isFinite(remainMs) || totalMs <= 0) return null;
+  const elapsed = Math.max(0, Math.min(1, 1 - remainMs / totalMs));
+  return Math.round(elapsed * 100);
+}
 let turnJustFinished = false;
 let turnDoneTimer: number | undefined;
 
@@ -976,7 +1030,7 @@ function renderChatSidePane(code = false): string {
 function renderCodeEditorStack(): string {
   const active = state.openTabs.find((t) => t.path === state.activeFile);
   const showEd = state.panels.show_editor;
-  const showTerm = state.panels.show_terminal;
+  const showTerm = isTerminalOpen();
 
   return `
     <div class="frame-editor-stack">
@@ -1045,6 +1099,59 @@ function renderModal(): string {
               <button class="ds-btn" id="btn-modal-relocate">Relocate Moved Folder</button>
               <button class="ds-btn ds-btn-primary" id="btn-modal-init-cs">Open / Init</button>
             </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (state.modal === 'usage') {
+    const filtered = usageFilter === 'all' ? usageData : usageData.filter(u => u.instance_id === usageFilter);
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card usage-dialog-card">
+          <div class="usage-topbar">
+            <div class="usage-topbar-left">
+              <span class="crumb-section">Usage</span>
+              <span class="crumb-sep">/</span>
+              <select class="composer-select" id="usage-provider-filter">
+                <option value="all" ${usageFilter === 'all' ? 'selected' : ''}>All providers</option>
+                ${usageData.map(u => `<option value="${esc(u.instance_id)}" ${usageFilter === u.instance_id ? 'selected' : ''}>${esc(u.display_name || u.instance_id)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="row" style="gap:6px">
+              <span class="ds-badge">Limits</span>
+              <button class="icon-btn" id="btn-refresh-usage" title="Refresh limits" ${usageLoading ? 'disabled' : ''}>&#8635;</button>
+              <button class="icon-btn" id="btn-close-modal" title="Close">${icons.close}</button>
+            </div>
+          </div>
+          <div class="usage-body">
+            ${usageLoading && !usageData.length ? '<div class="usage-note">Checking official provider usage limits...</div>' : ''}
+            ${!usageLoading && !filtered.length ? '<div class="usage-note">Enable a provider with Usage access turned on in Settings &rarr; Providers to view live limits.</div>' : ''}
+            ${filtered.map(u => `
+              <div class="usage-group">
+                <div class="usage-group-head">
+                  <span class="t3-prov-badge">${esc(driverBadgeText(u.driver))}</span>
+                  <span>${esc(u.display_name || u.driver)}</span>
+                  ${u.plan ? `<span class="ds-badge">${esc(u.plan)}</span>` : ''}
+                </div>
+                ${u.available && u.windows?.length ? u.windows.map(w => {
+                  const pace = pacePercent(w);
+                  const fillCls = w.left_percent <= 15 ? 'is-low' : u.driver === 'antigravity' ? 'is-antigravity' : u.driver === 'claude' ? 'is-claude' : '';
+                  const resetTxt = formatResetCountdown(w.resets_at);
+                  return `<div class="usage-card">
+                    <div class="usage-card-meta">
+                      <span class="usage-card-label">${esc(w.label)}</span>
+                      <div class="usage-card-pct"><b>${Math.round(w.left_percent)}%</b><span>left</span></div>
+                    </div>
+                    <div class="usage-track">
+                      <div class="usage-fill ${fillCls}" style="width:${Math.max(0, Math.min(100, w.left_percent))}%"></div>
+                      ${pace !== null ? `<div class="usage-pace" style="left:${pace}%" title="Expected elapsed time"></div>` : ''}
+                      ${resetTxt ? `<span class="usage-reset">&#8635; ${esc(resetTxt)}</span>` : ''}
+                    </div>
+                  </div>`;
+                }).join('') : `<div class="usage-note">${esc(u.message || 'Live quota windows are not available for this provider.')}</div>`}
+              </div>
+            `).join('')}
           </div>
         </div>
       </div>
@@ -1403,10 +1510,10 @@ function render() {
   const styleVars = `--sidebar-w:${l.sidebar_width}px;--side-w:${l.side_width}px;--explorer-w:${l.explorer_width}px;--chat-ratio:${l.chat_ratio};--editor-ratio:${l.editor_ratio}`;
 
   const markup = `
-    <header class="titlebar"><div class="titlebar-space"><button id="btn-brand" class="brand-btn" aria-label="Expand sidebar"><img src="./logo.svg" alt="" class="brand-logo" /><span class="brand-title">AIDE</span></button><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.codespaces.find(entry => entry.path === state.activeDir)?.name || "Open Folder")}</button><div class="titlebar-actions">
+    <header class="titlebar"><div class="titlebar-space"><button id="btn-brand" class="brand-btn" aria-label="Expand sidebar"><img src="./logo.svg" alt="" class="brand-logo" /><span class="brand-title">AIDE</span></button><nav class="titlebar-menu" aria-label="Workspace menu"><button id="menu-open">Open Folder</button><button id="menu-usage">Usage</button><button id="menu-settings">Settings</button></nav></div><button class="titlebar-project" id="titlebar-open">${esc(state.codespaces.find(entry => entry.path === state.activeDir)?.name || "Open Folder")}</button><div class="titlebar-actions">
           <div class="panel-toggles" aria-label="Toggle panels">
             ${state.mode === 'code' ? `<button class="panel-toggle-btn ${state.panels.show_editor ? 'is-on' : ''}" data-toggle-panel="editor" title="Toggle Code Editor"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="8 8 4 12 8 16"/><polyline points="16 8 20 12 16 16"/></svg></button>` : ''}
-            <button class="panel-toggle-btn ${state.panels.show_terminal ? 'is-on' : ''}" data-toggle-panel="terminal" title="${state.mode === 'chat' ? 'Toggle Terminal / Utility panel' : 'Toggle bottom panel'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/></svg></button>
+            <button class="panel-toggle-btn ${isTerminalOpen() ? 'is-on' : ''}" data-toggle-panel="terminal" title="${state.mode === 'chat' ? 'Toggle Terminal panel (this codespace)' : 'Toggle bottom panel (this codespace)'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/></svg></button>
             ${state.mode === 'code' ? `<button class="panel-toggle-btn ${state.panels.show_explorer ? 'is-on' : ''}" data-toggle-panel="explorer" title="Toggle File Explorer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg></button>` : ''}
           </div>
           <div class="mode-switch" role="tablist" aria-label="Workspace mode">
@@ -1417,8 +1524,8 @@ function render() {
       ${renderSidebar()}
       ${state.sidebarCollapsed ? `<div style="width:8px;flex-shrink:0"></div>` : `<div class="splitter splitter-v" data-resize="sidebar"></div>`}
       ${state.mode === 'chat'
-        ? `${renderChatPane()}${state.panels.show_terminal ? `<div class="splitter splitter-v" data-resize="side"></div>${renderChatSidePane()}` : ''}`
-        : `<div class="frame-code-center" id="code-center">${renderChatPane()}${state.panels.show_editor || state.panels.show_terminal ? `<div class="splitter splitter-v" data-resize="chat"></div>${renderCodeEditorStack()}` : ''}</div>${state.panels.show_explorer ? `<div class="splitter splitter-v" data-resize="explorer"></div>${renderExplorer()}` : ''}`
+        ? `${renderChatPane()}${isTerminalOpen() ? `<div class="splitter splitter-v" data-resize="side"></div>${renderChatSidePane()}` : ''}`
+        : `<div class="frame-code-center" id="code-center">${renderChatPane()}${state.panels.show_editor || isTerminalOpen() ? `<div class="splitter splitter-v" data-resize="chat"></div>${renderCodeEditorStack()}` : ''}</div>${state.panels.show_explorer ? `<div class="splitter splitter-v" data-resize="explorer"></div>${renderExplorer()}` : ''}`
       }
     </div>
     ${renderModal()}
@@ -1860,6 +1967,12 @@ function bindEvents(root: HTMLElement) {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     }, { signal: bindings?.signal });
   });
+  root.querySelector('#menu-usage')?.addEventListener('click', () => { state.modal = 'usage'; render(); void loadUsageLimits(); }, { signal: bindings?.signal });
+  root.querySelector('#btn-refresh-usage')?.addEventListener('click', () => void loadUsageLimits(), { signal: bindings?.signal });
+  root.querySelector<HTMLSelectElement>('#usage-provider-filter')?.addEventListener('change', e => {
+    usageFilter = (e.currentTarget as HTMLSelectElement).value;
+    render();
+  }, { signal: bindings?.signal });
   root.querySelector('#menu-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
   root.querySelector('#btn-open-settings')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
   root.querySelector('#btn-open-settings-gear')?.addEventListener('click', () => { state.modal = 'settings'; render(); }, { signal: bindings?.signal });
@@ -2202,7 +2315,7 @@ function bindEvents(root: HTMLElement) {
     btn.addEventListener('click', () => {
       const p = btn.dataset.togglePanel;
       if (p === 'sidebar') state.sidebarCollapsed = !state.sidebarCollapsed;
-      if (p === 'terminal') state.panels.show_terminal = !state.panels.show_terminal;
+      if (p === 'terminal') { toggleTerminalForActiveCodespace(); render(); return; }
       if (p === 'editor') state.panels.show_editor = !state.panels.show_editor;
       if (p === 'explorer') state.panels.show_explorer = !state.panels.show_explorer;
       void persistSettings();

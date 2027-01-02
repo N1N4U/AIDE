@@ -288,3 +288,8 @@ func (s *Service) AddProviderInstance(driver, displayName string) (providers.Ins
 func (s *Service) DeleteProviderInstance(id string) error {
 	return providers.DeleteInstance(id)
 }
+
+// GetUsageLimits fetches real-time rate limit windows for enabled providers.
+func (s *Service) GetUsageLimits() []providers.ProviderUsage {
+	return providers.FetchAllUsage()
+}

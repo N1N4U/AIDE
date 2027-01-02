@@ -312,7 +312,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		promptLower := strings.ToLower(prompt)
 		for _, n := range allNodes {
 			matched := false
-			if len(n.ID) >= 3 && strings.Contains(promptLower, strings.ToLower(n.ID)) {
+			if len(n.ID) >= 3 && containsWord(promptLower, strings.ToLower(n.ID)) {
 				matched = true
 			}
 			for _, nf := range n.Files {
@@ -321,7 +321,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 					break
 				}
 				base := strings.ToLower(filepath.Base(nf))
-				if len(base) >= 4 && (strings.Contains(promptLower, strings.ToLower(nf)) || strings.Contains(promptLower, base)) {
+				if len(base) >= 4 && (strings.Contains(promptLower, strings.ToLower(nf)) || containsWord(promptLower, base)) {
 					matched = true
 					break
 				}
@@ -333,7 +333,7 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 					}
 					for _, sym := range strings.Split(strings.TrimPrefix(strings.TrimSpace(line), "- Symbols:"), ",") {
 						clean := strings.ToLower(strings.Trim(strings.TrimSpace(sym), "`"))
-						if len(clean) >= 4 && strings.Contains(promptLower, clean) {
+						if len(clean) >= 4 && containsWord(promptLower, clean) {
 							matched = true
 							break
 						}
@@ -354,15 +354,19 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		}
 	}
 	contextEnd := input.Len()
-	start := len(history)
-	for budget := 24000; start > 0; {
-		budget -= len(history[start-1].Text)
-		if budget < 0 {
-			break
+	// Skip oversized single messages instead of breaking immediately so earlier concise turns still fit.
+	hBudget := 24000
+	var pickedHistory []ChatMessage
+	for i := len(history) - 1; i >= 0 && hBudget > 0; i-- {
+		msg := history[i]
+		if len(msg.Text) > hBudget {
+			continue
 		}
-		start--
+		hBudget -= len(msg.Text)
+		pickedHistory = append(pickedHistory, msg)
 	}
-	for _, message := range history[start:] {
+	for i := len(pickedHistory) - 1; i >= 0; i-- {
+		message := pickedHistory[i]
 		fmt.Fprintf(&input, "\n\nPrevious %s message\n%s", message.Role, message.Text)
 		if len(message.Attachments) > 0 {
 			fmt.Fprintf(&input, "\nAttached paths: %q", message.Attachments)
@@ -586,8 +590,20 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		if eff, rerr := rules.Load(dir); rerr == nil && eff.Strict && len(changed) > 0 {
 			stage := mapRoleToGateStage(role)
 			var exitPtr *int
-			if (stage == "build" || stage == "fix" || stage == "test") && eff.BuildCmd != "" {
-				if sr, serr := s.RunShellCommand(dir, eff.BuildCmd); serr == nil {
+			cmdToRun := ""
+			if stage == "test" && eff.TestCmd != "" {
+				cmdToRun = eff.TestCmd
+			} else if stage == "build" && eff.BuildCmd != "" {
+				cmdToRun = eff.BuildCmd
+			} else if stage == "fix" {
+				if eff.TestCmd != "" {
+					cmdToRun = eff.TestCmd
+				} else if eff.BuildCmd != "" {
+					cmdToRun = eff.BuildCmd
+				}
+			}
+			if cmdToRun != "" {
+				if sr, serr := s.RunShellCommand(dir, cmdToRun); serr == nil {
 					code := sr.ExitCode
 					exitPtr = &code
 				}
@@ -626,6 +642,30 @@ func (s *Service) CreateWorkspaceThread(dir, id, parent string) (contextgit.Thre
 		}
 	}
 	return contextgit.CreateChildThread(dir, id, "New Thread", parent, nil)
+}
+
+func containsWord(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	isWordChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		leftOK := pos == 0 || !isWordChar(haystack[pos-1])
+		end := pos + len(needle)
+		rightOK := end >= len(haystack) || !isWordChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
 }
 
 func mapRoleToGateStage(role string) string {

@@ -133,6 +133,7 @@ func main() {
 		case "/desktop/maximize":
 			window.ToggleMaximise()
 		case "/desktop/close":
+			svc.CloseTerminals()
 			window.Close()
 		default:
 			http.NotFound(w, r)

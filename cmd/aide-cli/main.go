@@ -188,6 +188,7 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	_ = codespace.EnsureAgentsStub(*dir, meta.Name)
 	drift, err := contextgit.DetectDrift(*dir)
 	if err != nil {
 		return err
@@ -232,6 +233,10 @@ func cmdCheckpoint(args []string) error {
 	}
 	nodes, _ := contextgit.ListNodes(*dir)
 	_, _ = lean.WriteIndexAndNodes(*dir, nodes)
+	if meta, merr := codespace.ReadMeta(*dir); merr == nil {
+		eff, _ := rules.Load(*dir)
+		_, _ = lean.BuildSnapshot(*dir, meta, eff.Body, "", nodes)
+	}
 	return printJSON(cp)
 }
 
@@ -246,6 +251,7 @@ func cmdSnapshot(args []string) error {
 	if err != nil {
 		return err
 	}
+	_ = codespace.EnsureAgentsStub(*dir, meta.Name)
 	nodes, err := contextgit.ListNodes(*dir)
 	if err != nil {
 		return err

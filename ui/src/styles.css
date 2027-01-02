@@ -1342,3 +1342,24 @@ button { cursor: pointer; user-select: none; }
 .act-add { color:#22c55e; font-weight:600; }
 .act-del { color:#ef4444; font-weight:600; }
 .act-cmd { color:var(--theme-blue); font-weight:600; margin-right:6px; }
+/* Usage Limits dialog (no glow, T3 Code-style striped bar + pace marker) */
+.usage-dialog-card { width:min(820px, calc(100vw - 48px)); max-height:82vh; display:flex; flex-direction:column; overflow:hidden; }
+.usage-topbar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 16px; border-bottom:1px solid var(--ds-divider); }
+.usage-topbar-left { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--theme-text-strong); }
+.usage-body { padding:18px 20px; overflow-y:auto; display:flex; flex-direction:column; gap:18px; }
+.usage-group { display:flex; flex-direction:column; gap:10px; }
+.usage-group-head { display:flex; align-items:center; gap:8px; font-size:13.5px; font-weight:600; color:var(--theme-text-strong); }
+.usage-card { display:grid; grid-template-columns:150px 1fr; align-items:center; gap:18px; padding:14px 16px; border:1px solid var(--ds-border); border-radius:10px; background:var(--theme-bg-base); }
+.usage-card-meta { display:flex; flex-direction:column; gap:3px; }
+.usage-card-label { font-size:12px; color:var(--ds-text-muted); font-weight:500; }
+.usage-card-pct { display:flex; align-items:baseline; gap:5px; }
+.usage-card-pct b { font-size:24px; font-weight:700; color:var(--theme-text-strong); letter-spacing:-0.02em; font-variant-numeric:tabular-nums; }
+.usage-card-pct span { font-size:12px; color:var(--ds-text-muted); }
+.usage-track { position:relative; height:26px; border-radius:6px; overflow:hidden; border:1px solid var(--ds-border); background:repeating-linear-gradient(-45deg, rgba(255,255,255,0.03) 0, rgba(255,255,255,0.03) 4px, transparent 4px, transparent 9px); }
+.usage-fill { height:100%; border-radius:5px 0 0 5px; background:#52525b; transition:width .3s ease; }
+.usage-fill.is-antigravity { background:#1e3a8a; }
+.usage-fill.is-claude { background:#9a3412; }
+.usage-fill.is-low { background:#b91c1c; }
+.usage-pace { position:absolute; top:2px; bottom:2px; width:2px; background:#f4f4f5; pointer-events:none; }
+.usage-reset { position:absolute; right:6px; top:50%; transform:translateY(-50%); font-size:11px; font-family:var(--font-mono); color:#e4e4e7; background:rgba(9,9,11,0.82); border:1px solid var(--ds-border); border-radius:5px; padding:2px 6px; white-space:nowrap; }
+.usage-note { padding:12px 14px; border:1px solid var(--ds-border); border-radius:10px; background:var(--theme-bg-base); color:var(--ds-text-muted); font-size:12.5px; }

@@ -154,7 +154,7 @@ func VerifyGate(eff EffectiveRules, stage string, ev GateEvidence) GateResult {
 			ok = false
 			msg = fmt.Sprintf("stage %q detected no changed files", stage)
 		}
-	case "fix", "build":
+	case "fix", "build", "test":
 		if ev.ExitCode == nil {
 			ok = false
 			msg = fmt.Sprintf("stage %q requires command exit code", stage)

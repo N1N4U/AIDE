@@ -85,19 +85,35 @@ func (s *Service) InitCodespace(dir, name string) (codespace.Meta, error) {
 	}
 	// Baseline files.json once on brand-new codespace so Checkpoint starts at (0).
 	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "checkpoints", "files.json")); os.IsNotExist(statErr) {
-		_, _ = contextgit.Checkpoint(dir, "initial baseline", nil)
+		if _, err := contextgit.Checkpoint(dir, "initial baseline", nil); err != nil {
+			return meta, fmt.Errorf("initial baseline checkpoint failed: %w", err)
+		}
 	}
 	// Auto-index Context Git graph on first open if no nodes exist yet, and ensure snapshot.md exists.
-	nodes, _ := contextgit.ListNodes(dir)
+	nodes, err := contextgit.ListNodes(dir)
+	if err != nil {
+		return meta, err
+	}
 	if len(nodes) == 0 {
-		if _, idxErr := contextgit.AutoIndex(dir); idxErr == nil {
-			nodes, _ = contextgit.ListNodes(dir)
-			_, _ = lean.WriteIndexAndNodes(dir, nodes)
+		if _, err := contextgit.AutoIndex(dir); err != nil {
+			return meta, fmt.Errorf("auto-index failed: %w", err)
+		}
+		nodes, err = contextgit.ListNodes(dir)
+		if err != nil {
+			return meta, err
+		}
+		if _, err := lean.WriteIndexAndNodes(dir, nodes); err != nil {
+			return meta, err
 		}
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, codespace.AIDirName, "snapshot.md")); os.IsNotExist(statErr) {
-		eff, _ := rules.Load(dir)
-		_, _ = lean.BuildSnapshot(dir, meta, eff.Body, "", nodes)
+		eff, err := rules.Load(dir)
+		if err != nil {
+			return meta, err
+		}
+		if _, err := lean.BuildSnapshot(dir, meta, eff.Body, "", nodes); err != nil {
+			return meta, err
+		}
 	}
 	return meta, ensureInitialThread(dir)
 }
@@ -177,6 +193,10 @@ func (s *Service) Checkpoint(dir, message string, verifiedNodes []string) (conte
 	}
 	nodes, _ := contextgit.ListNodes(dir)
 	_, _ = lean.WriteIndexAndNodes(dir, nodes)
+	if meta, merr := codespace.ReadMeta(dir); merr == nil {
+		eff, _ := rules.Load(dir)
+		_, _ = lean.BuildSnapshot(dir, meta, eff.Body, "", nodes)
+	}
 	return cp, nil
 }
 
