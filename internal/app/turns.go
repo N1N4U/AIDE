@@ -190,6 +190,32 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 	if err != nil {
 		return result, err
 	}
+	// True mid-thread handoff: when switching providers inside the same thread,
+	// generate a fresh structured handoff.md packet BEFORE assembling the prompt
+	// so the new provider's very first turn receives it.
+	if last := len(history) - 1; last >= 0 {
+		prevProvider := ""
+		for i := last; i >= 0; i-- {
+			if history[i].Role == "assistant" && history[i].Provider != "" {
+				prevProvider = history[i].Provider
+				break
+			}
+		}
+		if prevProvider != "" && prevProvider != provider {
+			summaryGoal := prompt
+			if len(summaryGoal) > 200 {
+				summaryGoal = summaryGoal[:200] + "…"
+			}
+			nodes, _ := contextgit.ListNodes(dir)
+			nodeIDs := make([]string, 0, len(nodes))
+			for _, n := range nodes {
+				if len(nodeIDs) < 6 {
+					nodeIDs = append(nodeIDs, n.ID)
+				}
+			}
+			_, _ = router.BuildHandoff(dir, thread, summaryGoal, role, "Continue seamlessly from "+prevProvider, nodeIDs)
+		}
+	}
 	snapshot, err := s.BuildSnapshot(dir, role)
 	if err != nil {
 		return result, err
@@ -319,35 +345,19 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 
 	var antigravitySession string
 	sessionPath := ".ai/cache/" + thread + ".agy-session"
-	// True mid-thread handoff: when switching providers inside the same thread,
-	// auto-generate a fresh structured handoff.md packet before calling the new provider.
-	if last := len(history) - 1; last >= 0 {
-		prevProvider := ""
-		for i := last; i >= 0; i-- {
-			if history[i].Role == "assistant" && history[i].Provider != "" {
-				prevProvider = history[i].Provider
-				break
-			}
-		}
-		if prevProvider != "" && prevProvider != provider {
-			summaryGoal := prompt
-			if len(summaryGoal) > 200 {
-				summaryGoal = summaryGoal[:200] + "…"
-			}
-			nodes, _ := contextgit.ListNodes(dir)
-			nodeIDs := make([]string, 0, len(nodes))
-			for _, n := range nodes {
-				if len(nodeIDs) < 6 {
-					nodeIDs = append(nodeIDs, n.ID)
-				}
-			}
-			_, _ = router.BuildHandoff(dir, thread, summaryGoal, role, "Continue seamlessly from "+prevProvider, nodeIDs)
-		}
+	providerDriver := provider
+	providerInst, hasProviderInst := providers.GetInstance(provider)
+	if hasProviderInst {
+		providerDriver = providerInst.Driver
 	}
-	if provider == "antigravity" {
+	if providerDriver == "antigravity" {
 		selection := providers.ACPSelection{Model: model, Effort: effort, OnSession: func(id string) {
 			antigravitySession = id
 		}}
+		if hasProviderInst {
+			selection.BinaryPath = providerInst.BinaryPath
+			selection.Env = providers.BuildProcessEnv(providerInst)
+		}
 		if last := len(history) - 1; last >= 0 && history[last].Role == "assistant" && history[last].Provider == provider {
 			if data, err := root.ReadFile(sessionPath); err == nil {
 				var previous struct{ ID, MessageID string }

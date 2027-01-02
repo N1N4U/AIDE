@@ -121,9 +121,14 @@ func BuildArgs(providerID, prompt string) ([]string, error) {
 
 // RunPrompt spawns the official unmodified CLI binary inside workDir and emits canonical events.
 func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, onEvent func(CanonicalEvent), selection ...string) (string, error) {
+	inst, hasInst := GetInstance(providerID)
+	driverID := providerID
+	if hasInst {
+		driverID = inst.Driver
+	}
 	var binary string
 	for _, p := range KnownProviders {
-		if p.ID == providerID {
+		if p.ID == driverID {
 			binary = p.Binary
 			break
 		}
@@ -131,11 +136,23 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	if binary == "" {
 		return "", fmt.Errorf("unknown provider %q", providerID)
 	}
-	lp, err := exec.LookPath(binary)
-	if err != nil {
-		return "", fmt.Errorf("provider CLI %q not installed on PATH", binary)
+	lp := ""
+	if hasInst && inst.BinaryPath != "" {
+		if _, statErr := os.Stat(inst.BinaryPath); statErr == nil {
+			lp = inst.BinaryPath
+		}
 	}
-	args, err := BuildArgs(providerID, prompt)
+	if lp == "" {
+		var err error
+		lp, err = exec.LookPath(binary)
+		if err != nil {
+			lp = fallbackBinaryPath(driverID)
+		}
+		if lp == "" {
+			return "", fmt.Errorf("provider CLI %q not installed on PATH", binary)
+		}
+	}
+	args, err := BuildArgs(driverID, prompt)
 	if err != nil {
 		return "", err
 	}
@@ -149,7 +166,7 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	if len(selection) > 2 {
 		permMode = selection[2]
 	}
-	switch providerID {
+	switch driverID {
 	case "codex":
 		args = []string{"exec", "--json", "--skip-git-repo-check"}
 		switch permMode {
@@ -174,6 +191,9 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 		args = append(args, "-")
 	case "opencode":
 		args = []string{"run", "--format", "json"}
+		if hasInst && inst.ServerURL != "" {
+			args = append(args, "--attach", inst.ServerURL)
+		}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
@@ -214,7 +234,10 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	cmd := exec.CommandContext(ctx, lp, args...)
 	proc.HideWindow(cmd)
 	cmd.Dir = workDir
-	if providerID == "codex" {
+	if hasInst {
+		cmd.Env = BuildProcessEnv(inst)
+	}
+	if driverID == "codex" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
 	stdout, err := cmd.StdoutPipe()
@@ -232,11 +255,11 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := sc.Text() + "\n"
-		if providerID == "codex" || providerID == "opencode" {
-			if activity := toolActivity(providerID, sc.Bytes()); activity != "" {
+		if driverID == "codex" || driverID == "opencode" {
+			if activity := toolActivity(driverID, sc.Bytes()); activity != "" {
 				emit("activity", activity)
 			}
-			line = assistantEvent(providerID, sc.Bytes())
+			line = assistantEvent(driverID, sc.Bytes())
 			if line == "" {
 				continue
 			}

@@ -23,6 +23,7 @@ var (
 
 func main() {
 	svc := appservice.NewService(version, buildSHA)
+	svc.StartCatalogPrefetch()
 	defer svc.CloseTerminals()
 
 	distFS, err := fs.Sub(aide.UIAssets, "ui/dist")

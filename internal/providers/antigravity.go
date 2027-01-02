@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -41,17 +42,34 @@ type ACPSelection struct {
 	Effort       string
 	ResumeID     string
 	ResumePrompt string
+	BinaryPath   string
+	Env          []string
 	OnSession    func(string)
 }
 
 // RunAntigravity uses the official local agy runtime and ACP v1 over stdio.
 func RunAntigravity(ctx context.Context, dir, prompt string, onText func(string), permission func(PermissionRequest) string, selection ACPSelection) error {
-	binary, err := exec.LookPath("agy")
-	if err != nil {
-		return errors.New("Antigravity CLI (agy) is missing from PATH")
+	binary := ""
+	if selection.BinaryPath != "" {
+		if _, err := os.Stat(selection.BinaryPath); err == nil {
+			binary = selection.BinaryPath
+		}
+	}
+	if binary == "" {
+		var err error
+		binary, err = exec.LookPath("agy")
+		if err != nil {
+			binary = fallbackBinaryPath("antigravity")
+		}
+		if binary == "" {
+			return errors.New("Antigravity ACP runtime (agy) is missing from PATH")
+		}
 	}
 	cmd := exec.CommandContext(ctx, binary, "acp")
 	cmd.Dir = dir
+	if len(selection.Env) > 0 {
+		cmd.Env = selection.Env
+	}
 	cmd.Stderr = io.Discard
 	proc.HideWindow(cmd)
 	in, err := cmd.StdinPipe()

@@ -25,6 +25,39 @@ type GraphNode = { id: string; status: string; files?: string[]; edges_out?: str
 type CommitRecord = { id: string; message: string; git_sha?: string; created_at: string; modified?: string[]; added?: string[]; deleted?: string[] };
 type ThreadMeta = { pinned?: boolean; unread?: boolean; archived?: boolean; deleted?: boolean; retitle?: boolean; id: string; title: string; parent_id?: string; active_nodes?: string[] };
 type ProviderInfo = { id: string; name: string; binary: string; installed: boolean; version?: string; supports_resume?: boolean; supports_approvals?: boolean; supports_catalog?: boolean; supports_effort?: boolean; supports_permissions?: boolean };
+type ProviderEnvVar = { name: string; value: string; sensitive?: boolean };
+type ProviderInstance = {
+  id: string;
+  driver: string;
+  display_name: string;
+  enabled: boolean;
+  usage_access: boolean;
+  binary_path?: string;
+  home_dir?: string;
+  server_url?: string;
+  server_password?: string;
+  sign_in_method?: string;
+  env?: ProviderEnvVar[];
+  custom_models?: string[];
+  accent_color?: string;
+};
+type ProviderInstanceView = ProviderInstance & {
+  binary: string;
+  protocol: string;
+  installed: boolean;
+  resolved_path?: string;
+  version?: string;
+  supports_resume?: boolean;
+  supports_approvals?: boolean;
+  supports_catalog?: boolean;
+  supports_effort?: boolean;
+  supports_permissions?: boolean;
+  model_count: number;
+  account?: string;
+  is_default: boolean;
+};
+type ProviderInstancesResp = { instances: ProviderInstanceView[]; checked_at: string; environment: string };
+type CachedCatalogsResp = { updated_at: string; catalogs: Record<string, ProviderCatalog> };
 type StageState = { stage: string; role?: string; provider?: string; status: string; summary?: string; tokens_est?: number };
 type PipelineResult = { workflow: string; strict: boolean; passed: boolean; stopped_at?: string; stages: StageState[]; checkpoint_id?: string; raw_tokens_est: number; lean_tokens_est: number };
 type RoleConfig = { role: string; provider: string; model?: string; notes?: string };
@@ -44,7 +77,7 @@ type TreeNode = { name: string; path: string; isDir: boolean; children: TreeNode
 type LayoutSettings = { sidebar_width: number; side_width: number; explorer_width: number; chat_ratio: number; editor_ratio: number };
 type PanelSettings = { show_terminal: boolean; show_editor: boolean; show_explorer: boolean };
 type PermissionMode = 'supervised' | 'auto_accept_edits' | 'auto' | 'full_access';
-type GlobalSettings = { mode: 'chat' | 'code'; permission_mode: PermissionMode; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; panels: PanelSettings; layout: LayoutSettings };
+type GlobalSettings = { mode: 'chat' | 'code'; permission_mode: PermissionMode; auto_update?: boolean; sidebar_collapsed: boolean; side_tab: 'terminal' | 'graph' | 'checkpoints' | 'rules'; panels: PanelSettings; layout: LayoutSettings };
 
 const DEFAULT_PANELS: PanelSettings = { show_terminal: true, show_editor: true, show_explorer: true };
 
@@ -80,6 +113,7 @@ const icons = {
 const state = {
   mode: 'chat' as 'chat' | 'code',
   permissionMode: 'supervised' as PermissionMode,
+  autoUpdate: true,
   permMenuOpen: false,
   panels: { ...DEFAULT_PANELS } as PanelSettings,
   explorerClip: null as null | { path: string; mode: 'cut' | 'copy' },
@@ -207,6 +241,7 @@ async function persistSettings() {
     const saved = await call<GlobalSettings>('SaveSettings', {
       mode: state.mode,
       permission_mode: state.permissionMode,
+      auto_update: state.autoUpdate,
       sidebar_collapsed: state.sidebarCollapsed,
       side_tab: state.sideTab,
       panels: state.panels,
@@ -221,13 +256,136 @@ async function persistSettings() {
 }
 
 let providerScan: Promise<void> | undefined;
-function loadProviders() {
-  providerScan ??= call<ProviderInfo[]>('DetectProviders').then(providers => {
+let providerInstances: ProviderInstanceView[] = [];
+let providerEnvName = 'Local';
+let providerCheckedAt = '';
+let startupUpdateRan = false;
+let forceScrollBottom = false;
+let addMenuOpen = false;
+let catalogsRefreshing = false;
+
+function driverCatalogKey(id: string): string {
+  const inst = providerInstances.find(p => p.id === id);
+  return inst?.driver || id;
+}
+
+function driverBadgeText(driver: string): string {
+  switch (driver) {
+    case 'antigravity': return 'AN';
+    case 'codex': return 'CX';
+    case 'claude': return 'CL';
+    case 'opencode': return 'OC';
+    case 'gemini': return 'GM';
+    default: return driver.slice(0, 2).toUpperCase();
+  }
+}
+
+function formatRelativeTime(iso: string): string {
+  if (!iso) return 'never';
+  const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diff < 45) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  return `${Math.floor(diff / 3600)}h ago`;
+}
+
+function applyCachedCatalogs(resp: CachedCatalogsResp | null | undefined) {
+  if (!resp?.catalogs) return;
+  for (const [k, v] of Object.entries(resp.catalogs)) {
+    if (v?.models?.length) catalogs[k] = v;
+  }
+}
+
+async function runStartupAutoUpdateCheck() {
+  if (startupUpdateRan || !state.autoUpdate) return;
+  startupUpdateRan = true;
+  try {
+    const info = await call<UpdateResult>('CheckUpdate', 'stable');
+    state.updateInfo = info;
+    if (info.update_available && info.download_url && !state.updating) {
+      state.updating = `Updating AIDE to ${info.latest_version}...`;
+      render();
+      const res = await call<UpdateResult>('ApplyUpdate', 'stable');
+      if (res.update_available) {
+        state.updating = 'Update verified. Restarting AIDE...';
+        render();
+        window.setTimeout(() => {
+          if (state.updating) {
+            state.updating = '';
+            render();
+            toast('Update applied. Please reopen AIDE if it did not restart automatically.', 'error');
+          }
+        }, 12000);
+      } else {
+        state.updating = '';
+        render();
+      }
+    }
+  } catch (e) {
+    state.statusText = `Auto-update check skipped: ${e}`;
+  }
+}
+
+function loadProviders(force = false) {
+  if (force) providerScan = undefined;
+  providerScan ??= Promise.all([
+    call<ProviderInfo[]>('DetectProviders'),
+    call<ProviderInstancesResp>('ListProviderInstances').catch(() => null),
+    call<CachedCatalogsResp>('GetCachedCatalogs').catch(() => null),
+  ]).then(([providers, instResp, cachedResp]) => {
     state.providers = providers || [];
+    applyCachedCatalogs(cachedResp);
+    if (instResp?.instances?.length) {
+      providerInstances = instResp.instances;
+      providerEnvName = instResp.environment || 'Local';
+      providerCheckedAt = instResp.checked_at || '';
+      // Sync localStorage set with persisted enabled instances for backwards compat.
+      for (const inst of providerInstances) {
+        if (inst.enabled) configuredProviders.add(inst.id);
+        else configuredProviders.delete(inst.id);
+      }
+      // If user had legacy localStorage configured providers on first run, migrate them.
+      if (providerInstances.every(i => !i.enabled) && configuredProviders.size > 0) {
+        for (const inst of providerInstances) {
+          if (configuredProviders.has(inst.id) && inst.installed) {
+            inst.enabled = true;
+            void saveProviderInstance(inst, false);
+          }
+        }
+      }
+    }
     const ready = readyProviders();
     if (!ready.some(provider => provider.id === state.selectedProvider)) state.selectedProvider = ready[0]?.id || '';
     render();
   }).catch(() => { providerScan = undefined; });
+}
+
+async function saveProviderInstance(inst: ProviderInstanceView, shouldRender = true) {
+  try {
+    await call('SaveProviderInstance', {
+      id: inst.id,
+      driver: inst.driver,
+      display_name: inst.display_name,
+      enabled: inst.enabled,
+      usage_access: inst.usage_access,
+      binary_path: inst.binary_path || '',
+      home_dir: inst.home_dir || '',
+      server_url: inst.server_url || '',
+      server_password: inst.server_password || '',
+      sign_in_method: inst.sign_in_method || '',
+      env: inst.env || [],
+      custom_models: inst.custom_models || [],
+      accent_color: inst.accent_color || '',
+    });
+    if (inst.enabled) configuredProviders.add(inst.id);
+    else configuredProviders.delete(inst.id);
+    localStorage.setItem('aide.providers', JSON.stringify([...configuredProviders]));
+    if (!readyProviders().some(p => p.id === state.selectedProvider)) {
+      state.selectedProvider = readyProviders()[0]?.id || '';
+    }
+    if (shouldRender) render();
+  } catch (err) {
+    toast(String(err), 'error');
+  }
 }
 async function refreshAll() {
   try {
@@ -240,6 +398,7 @@ async function refreshAll() {
         if (s) {
           state.mode = s.mode === 'code' ? 'code' : 'chat';
           state.permissionMode = s.permission_mode || 'supervised';
+          state.autoUpdate = s.auto_update !== false;
           state.sidebarCollapsed = !!s.sidebar_collapsed;
           state.sideTab = s.side_tab || 'terminal';
           if (s.panels) state.panels = { ...DEFAULT_PANELS, ...s.panels };
@@ -249,6 +408,7 @@ async function refreshAll() {
         // use defaults
       }
       state.settingsLoaded = true;
+      void runStartupAutoUpdateCheck();
     }
     state.codespaces = (await call<CodespaceEntry[]>('ListCodespaces')) || [];
     loadProviders();
@@ -429,11 +589,32 @@ let addingProviders = false;
 let providerPackageBusy = "";
 const installedByAide = new Set<string>();
 try { for (const id of JSON.parse(localStorage.getItem("aide.installedProviders") || "[]")) installedByAide.add(id); } catch { /* empty history */ }
-function readyProviders() { return state.providers.filter(provider => provider.installed && configuredProviders.has(provider.id)); }
+function readyProviders() {
+  if (providerInstances.length > 0) {
+    return providerInstances
+      .filter(inst => inst.installed && inst.enabled)
+      .map(inst => ({
+        id: inst.id,
+        name: inst.display_name || inst.id,
+        binary: inst.binary,
+        installed: inst.installed,
+        version: inst.version,
+        supports_resume: inst.supports_resume,
+        supports_approvals: inst.supports_approvals,
+        supports_catalog: inst.supports_catalog,
+        supports_effort: inst.supports_effort,
+        supports_permissions: inst.supports_permissions,
+      }));
+  }
+  return state.providers.filter(provider => provider.installed && configuredProviders.has(provider.id));
+}
 function loadCatalog(id: string, force = false) {
-  if (!id || catalogState[id] === 'Loading models...' || (!force && catalogs[id])) return;
+  const key = driverCatalogKey(id);
+  if (!id || (!force && (catalogs[id]?.models?.length || catalogs[key]?.models?.length))) return;
+  if (catalogState[id] === 'Loading models...') return;
   catalogState[id] = 'Loading models...';
-  void call<ProviderCatalog>('DiscoverProviderModels', id).then(catalog => {
+  void call<ProviderCatalog>('DiscoverProviderModels', key).then(catalog => {
+    catalogs[key] = catalog;
     catalogs[id] = catalog;
     catalogState[id] = '';
   }).catch(error => { catalogState[id] = String(error); }).finally(render);
@@ -510,15 +691,18 @@ function renderThreadTree(dir: string, threads: ThreadMeta[], current: boolean, 
   }).join('');
 }
 function renderProviderPicker() {
-  const provider = state.providers.find(item => item.id === state.selectedProvider);
-  const selection = providerModels[state.selectedProvider] || '';
-  const codex = state.selectedProvider === 'codex';
-  const antigravity = state.selectedProvider === 'antigravity';
   const available = readyProviders();
+  const provider = available.find(item => item.id === state.selectedProvider) || state.providers.find(item => item.id === state.selectedProvider);
+  const inst = providerInstances.find(p => p.id === state.selectedProvider);
+  const driver = inst?.driver || state.selectedProvider;
+  const selection = providerModels[state.selectedProvider] || '';
+  const codex = driver === 'codex';
+  const antigravity = driver === 'antigravity';
   if (!available.length) return '<button class="ds-btn" id="setup-chat-provider">Set up a provider</button>';
-  const catalog = catalogs[state.selectedProvider];
+  const catalog = catalogs[state.selectedProvider] || catalogs[driver];
   const discovered = catalog?.models || [];
-  const custom = (customModels[state.selectedProvider] || []).filter(id => !discovered.some(model => model.id === id));
+  const customSource = inst?.custom_models?.length ? inst.custom_models : (customModels[driver] || customModels[state.selectedProvider] || []);
+  const custom = customSource.filter(id => !discovered.some(model => model.id === id));
   const models = [{ id: '', name: 'Provider default' }, ...discovered, ...custom.map(id => ({ id, name: id }))];
   const efforts = catalog?.models.find(model => model.id === selection)?.efforts || [];
   const reasoning = efforts.length ? efforts : codex ? ['low', 'medium', 'high', 'xhigh'] : [];
@@ -873,17 +1057,166 @@ function renderModal(): string {
   // Settings modal (Providers, Rules, Plugins preview, Updates)
   let sBody = '';
   if (state.settingsTab === 'providers') {
-    const availableUnconfigured = state.providers.filter(item => !configuredProviders.has(item.id));
-    const readyUnconfiguredCount = availableUnconfigured.filter(item => item.installed).length;
-    const providers = addingProviders ? availableUnconfigured : readyProviders();
-    const selected = providers.find(provider => provider.id === inspectedProvider) || providers[0];
-    sBody = `<div class="row"><h3>${addingProviders ? 'Available providers' : 'Configured providers'}</h3><span class="spacer"></span><button class="ds-btn" id="add-provider">${addingProviders ? 'Back to configured' : `+ Add provider${readyUnconfiguredCount ? ` (${readyUnconfiguredCount})` : ''}`}</button></div>
-      <div class="provider-settings">
-        <nav aria-label="Provider list">${providers.map(provider => `<button class="tab-btn ${provider === selected ? 'is-active' : ''}" data-inspect-provider="${esc(provider.id)}"><b>${esc(provider.name)}</b><small>${provider.installed ? 'Runtime detected' : 'Missing'}</small></button>`).join('')}</nav>
-        <section>${selected ? `<h3>${esc(selected.name)}</h3><div class="ds-tile"><b>Runtime</b><p>${selected.installed ? esc(selected.version || 'Detected') : 'Missing'}</p><code>${esc(selected.binary)}</code><div class="row" style="flex-wrap:wrap;margin-top:6px">${selected.supports_resume ? '<span class="ds-badge ds-badge-green">Resume</span>' : ''}${selected.supports_approvals ? '<span class="ds-badge ds-badge-green">Live Approvals</span>' : ''}${selected.supports_catalog ? '<span class="ds-badge">Catalog</span>' : ''}${selected.supports_effort ? '<span class="ds-badge">Effort</span>' : ''}${selected.supports_permissions ? '<span class="ds-badge">Permissions</span>' : ''}</div>${selected.id === 'antigravity' && selected.installed ? `<button class="ds-btn" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity CLI'}</button>` : ''}</div><p class="muted">Sign in with the provider's CLI before enabling it.</p><div class="row">${selected.installed ? `<button class="ds-btn" data-toggle-provider="${esc(selected.id)}">${configuredProviders.has(selected.id) ? 'Disconnect' : 'Enable local runtime'}</button><button class="ds-btn" data-reload-models="${esc(selected.id)}">Check model catalog</button>` : '<p>Install the vendor CLI on PATH, then refresh.</p>'}${selected.id !== 'antigravity' && (!selected.installed || installedByAide.has(selected.id)) ? `<button class="ds-btn" data-install-provider="${esc(selected.id)}" ${providerPackageBusy ? 'disabled' : ''}>${providerPackageBusy === selected.id ? 'Working...' : selected.installed ? 'Update via npm' : 'Install via npm'}</button>` : ''}<button class="ds-btn" id="rescan-providers">Refresh runtimes</button></div>${['claude', 'gemini'].includes(selected.id) && selected.installed ? `<label class="theme-row">Model IDs <input class="ds-input" id="custom-provider-models" data-provider="${esc(selected.id)}" value="${esc((customModels[selected.id] || []).join(', '))}" placeholder="Comma-separated model IDs"></label>` : ''}
-        <p class="muted">${esc(catalogState[selected.id] || (catalogs[selected.id] ? catalogs[selected.id].models.length + ' models available' : ''))}</p>` : 'No providers configured. Use Add provider to set one up.'}</section>
-      </div>
-      <p class="muted">Antigravity uses the local agy ACP runtime. Sign in with agy login.</p>`;
+    const list = providerInstances.length > 0 ? providerInstances : state.providers.map(p => ({
+      id: p.id, driver: p.id, display_name: p.name, enabled: configuredProviders.has(p.id), usage_access: true,
+      binary: p.binary, protocol: p.id === 'antigravity' ? 'acp' : 'cli', installed: p.installed, version: p.version,
+      supports_resume: p.supports_resume, supports_approvals: p.supports_approvals, supports_catalog: p.supports_catalog,
+      supports_effort: p.supports_effort, supports_permissions: p.supports_permissions,
+      model_count: catalogs[p.id]?.models?.length || 0, is_default: true, env: [], custom_models: customModels[p.id] || [],
+    } as ProviderInstanceView));
+    const selected = list.find(p => p.id === inspectedProvider) || list[0];
+    const selCat = selected ? (catalogs[selected.id] || catalogs[selected.driver]) : undefined;
+    const selModelCount = selCat?.models?.length || selected?.model_count || 0;
+    const selStatusText = !selected ? '' : !selected.enabled ? 'Disabled' : !selected.installed ? 'Not installed' : selModelCount > 0 ? `Authenticated · ${selModelCount} models` : 'Runtime detected';
+    const signInHint = !selected ? '' : selected.driver === 'antigravity'
+      ? 'Antigravity uses the official local agy ACP runtime. Sign in with agy login.'
+      : selected.driver === 'codex' ? 'Sign in with codex login on this machine.'
+      : selected.driver === 'opencode' ? 'Uses the local OpenCode CLI or an optional running server URL.'
+      : `Sign in with ${selected.binary} before enabling it.`;
+    sBody = `
+      <div class="t3-prov-wrap">
+        <div class="t3-prov-topbar">
+          <div class="t3-prov-topbar-title">Providers <button class="t3-prov-icon-btn" id="t3-add-toggle" title="Add provider account">+</button></div>
+          <div class="t3-prov-topbar-actions">
+            <button class="ds-btn ds-btn-sm" id="t3-refresh-catalogs" ${catalogsRefreshing ? 'disabled' : ''}>${catalogsRefreshing ? 'Refreshing...' : 'Refresh models'}</button>
+            <span class="muted">Checked ${esc(formatRelativeTime(providerCheckedAt))}</span>
+            <button class="t3-prov-icon-btn" id="rescan-providers" title="Refresh runtimes">&#8635;</button>
+          </div>
+        </div>
+        <div class="t3-prov-shell">
+          <nav class="t3-prov-rail" aria-label="Provider instances">
+            ${list.map(p => {
+              const pCat = catalogs[p.id] || catalogs[p.driver];
+              const mCount = pCat?.models?.length || p.model_count || 0;
+              const dotCls = !p.enabled ? 'is-off' : p.installed ? 'is-ok' : 'is-warn';
+              const sub = !p.enabled ? 'Disabled' : !p.installed ? 'Not installed' : p.account ? p.account : mCount > 0 ? `Ready · ${mCount} models` : 'Runtime detected';
+              return `<div class="t3-prov-row ${p === selected ? 'is-active' : ''} ${!p.enabled ? 'is-disabled' : ''}" data-inspect-provider="${esc(p.id)}">
+                <span class="t3-prov-badge">${esc(driverBadgeText(p.driver))}</span>
+                <div class="t3-prov-row-meta">
+                  <div class="t3-prov-row-top">
+                    <span class="t3-prov-row-name">${esc(p.display_name || p.id)}</span>
+                    ${p.version ? `<span class="t3-prov-ver">v${esc(p.version.replace(/^v/i, ''))}</span>` : ''}
+                  </div>
+                  <div class="t3-prov-row-sub"><span class="t3-dot ${dotCls}"></span><span>${esc(sub)}</span></div>
+                </div>
+                <button type="button" role="switch" aria-checked="${p.enabled}" aria-label="Toggle ${esc(p.display_name)}" class="t3-switch ${p.enabled ? 'is-on' : ''}" data-inst-toggle="${esc(p.id)}"></button>
+              </div>`;
+            }).join('')}
+            <button type="button" class="t3-prov-add" id="t3-add-provider-btn">+ Add provider</button>
+            ${addMenuOpen ? `<div class="t3-add-menu">
+              ${state.providers.map(d => `<button type="button" class="ds-btn ds-btn-sm" data-add-driver="${esc(d.id)}">+ ${esc(d.name)}</button>`).join('')}
+            </div>` : ''}
+          </nav>
+          <section class="t3-prov-detail">
+            ${selected ? `
+              <div class="t3-prov-dhead">
+                <div class="t3-prov-dhead-left">
+                  <span class="t3-prov-badge">${esc(driverBadgeText(selected.driver))}</span>
+                  <h3>${esc(selected.display_name || selected.id)}</h3>
+                </div>
+                <div class="row" style="gap:6px">
+                  ${selected.version ? `<span class="t3-prov-ver">v${esc(selected.version.replace(/^v/i, ''))}</span>` : ''}
+                  ${!selected.is_default ? `<button type="button" class="t3-prov-icon-btn is-danger" data-delete-inst="${esc(selected.id)}" title="Remove this provider account">&#128465;</button>` : ''}
+                </div>
+              </div>
+
+              <div class="t3-prov-sec-title">Status</div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info">
+                  <div class="row" style="gap:6px"><span class="t3-dot ${!selected.enabled ? 'is-off' : selected.installed ? 'is-ok' : 'is-warn'}"></span><b>${esc(selStatusText)}</b></div>
+                  <small>${esc(signInHint)}</small>
+                  ${catalogState[selected.id] ? `<small>${esc(catalogState[selected.id])}</small>` : ''}
+                </div>
+                <div class="t3-prov-field-ctrl">
+                  ${selected.driver === 'antigravity' && selected.installed ? `<button class="ds-btn ds-btn-sm" id="update-antigravity" ${updatingAntigravity ? 'disabled' : ''}>${updatingAntigravity ? 'Updating...' : 'Update Antigravity (agy ACP)'}</button>` : ''}
+                  ${selected.driver !== 'antigravity' && (!selected.installed || installedByAide.has(selected.driver)) ? `<button class="ds-btn ds-btn-sm" data-install-provider="${esc(selected.driver)}" ${providerPackageBusy ? 'disabled' : ''}>${providerPackageBusy === selected.driver ? 'Working...' : selected.installed ? 'Update via npm' : 'Install via npm'}</button>` : ''}
+                </div>
+              </div>
+
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Display name</b><small>Custom label shown in the sidebar and model picker.</small></div>
+                <div class="t3-prov-field-ctrl"><input class="ds-input" id="inst-display-name" value="${esc(selected.display_name || '')}" placeholder="${esc(selected.driver)}" /></div>
+              </div>
+
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Usage access</b><small>Reads local session metadata where supported by the CLI.</small></div>
+                <div class="t3-prov-field-ctrl"><button type="button" role="switch" aria-checked="${selected.usage_access}" class="t3-switch ${selected.usage_access ? 'is-on' : ''}" id="inst-usage-toggle"></button></div>
+              </div>
+
+              <div class="t3-prov-sec-title">Setup</div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Environment</b><small>Device that runs this provider.</small></div>
+                <div class="t3-prov-field-ctrl"><span class="muted">${esc(providerEnvName)}</span></div>
+              </div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info">
+                  <b>Runtime</b>
+                  <small>${selected.installed ? esc(selected.resolved_path || selected.binary) : 'Not installed on PATH.'}</small>
+                  <div class="row" style="flex-wrap:wrap;gap:4px;margin-top:4px">
+                    ${selected.supports_resume ? '<span class="ds-badge ds-badge-green">Resume</span>' : ''}
+                    ${selected.supports_approvals ? '<span class="ds-badge ds-badge-green">Live Approvals</span>' : ''}
+                    ${selected.supports_catalog ? '<span class="ds-badge ds-badge-green">Catalog</span>' : ''}
+                    ${selected.supports_effort ? '<span class="ds-badge ds-badge-green">Effort</span>' : ''}
+                    ${selected.supports_permissions ? '<span class="ds-badge ds-badge-green">Permissions</span>' : ''}
+                  </div>
+                </div>
+                <div class="t3-prov-field-ctrl">
+                  <span class="muted">${selected.installed ? 'Installed.' : 'Missing'}</span>
+                  <button class="ds-btn ds-btn-sm" data-reload-models="${esc(selected.id)}">Check catalog</button>
+                </div>
+              </div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Account</b><small>${!selected.is_default ? 'Set a separate profile/home folder below to run another account.' : 'Uses your local official CLI login.'}</small></div>
+                <div class="t3-prov-field-ctrl"><span class="muted">${esc(selected.account || 'Provider default')}</span></div>
+              </div>
+
+              <div class="t3-prov-sec-title">Runtime</div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Binary path</b><small>Optional override path to the ${esc(selected.binary)} executable.</small></div>
+                <div class="t3-prov-field-ctrl"><input class="ds-input" id="inst-binary-path" value="${esc(selected.binary_path || '')}" placeholder="${esc(selected.binary)}" /></div>
+              </div>
+              ${selected.driver === 'antigravity' ? `<div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Sign-in method</b><small>Official authentication mode for agy ACP.</small></div>
+                <div class="t3-prov-field-ctrl"><select class="composer-select" id="inst-signin-method">
+                  <option value="google_account" ${(selected.sign_in_method || 'google_account') === 'google_account' ? 'selected' : ''}>Google account</option>
+                  <option value="gemini_enterprise" ${selected.sign_in_method === 'gemini_enterprise' ? 'selected' : ''}>Gemini Enterprise</option>
+                  <option value="api_key" ${selected.sign_in_method === 'api_key' ? 'selected' : ''}>Gemini API key</option>
+                </select></div>
+              </div>` : ''}
+              ${selected.driver === 'opencode' ? `<div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Server URL</b><small>Leave blank to spawn OpenCode locally when needed.</small></div>
+                <div class="t3-prov-field-ctrl"><input class="ds-input" id="inst-server-url" value="${esc(selected.server_url || '')}" placeholder="http://127.0.0.1:4096" /></div>
+              </div>
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Server password</b><small>Stored locally in %AppData%\\AIDE\\providers.json.</small></div>
+                <div class="t3-prov-field-ctrl"><input type="password" class="ds-input" id="inst-server-password" value="${esc(selected.server_password || '')}" placeholder="Not set" /></div>
+              </div>` : ''}
+              <div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>${selected.driver === 'codex' ? 'CODEX_HOME path' : 'Profile / Home folder'}</b><small>Optional isolated folder for multi-account sign-in.</small></div>
+                <div class="t3-prov-field-ctrl"><input class="ds-input" id="inst-home-dir" value="${esc(selected.home_dir || '')}" placeholder="Provider default" /></div>
+              </div>
+              ${['claude', 'gemini'].includes(selected.driver) ? `<div class="t3-prov-field">
+                <div class="t3-prov-field-info"><b>Custom model IDs</b><small>Comma-separated extra model IDs.</small></div>
+                <div class="t3-prov-field-ctrl"><input class="ds-input" id="inst-custom-models" value="${esc((selected.custom_models || []).join(', '))}" placeholder="model-a, model-b" /></div>
+              </div>` : ''}
+
+              <div class="t3-prov-sec-title">Environment</div>
+              <div class="t3-prov-field" style="align-items:flex-start">
+                <div class="t3-prov-field-info"><b>Variables</b><small>API keys, base URLs, and other per-instance CLI settings.</small></div>
+                <div class="t3-prov-field-ctrl"><button type="button" class="ds-btn ds-btn-sm" id="inst-add-env">+ Add variable</button></div>
+              </div>
+              <div class="t3-env-list">
+                ${(selected.env || []).map((ev, idx) => `<div class="t3-env-row" data-env-idx="${idx}">
+                  <input class="ds-input" data-env-name="${idx}" value="${esc(ev.name)}" placeholder="NAME" />
+                  <input class="ds-input" data-env-val="${idx}" type="${ev.sensitive ? 'password' : 'text'}" value="${esc(ev.value)}" placeholder="value" />
+                  <button type="button" class="ds-btn ds-btn-sm" data-env-secret="${idx}">${ev.sensitive ? 'Show' : 'Hide'}</button>
+                  <button type="button" class="t3-prov-icon-btn is-danger" data-env-del="${idx}" title="Remove variable">&times;</button>
+                </div>`).join('')}
+              </div>
+            ` : '<p class="muted">Select a provider on the left.</p>'}
+          </section>
+        </div>
+      </div>`;
   } else if (state.settingsTab === 'rules') {
     sBody = `
       <div class="ds-tile">
@@ -923,6 +1256,7 @@ function renderModal(): string {
 
   if (state.settingsTab === 'general') {
     sBody = `<h3>Workspace layout</h3><div class="ds-tile"><label class="row">Default view <span class="spacer"></span><select class="composer-select" id="default-view"><option value="chat">Chat</option><option value="code" ${state.mode === 'code' ? 'selected' : ''}>Code</option></select></label></div>
+      <h3>Updates</h3><div class="ds-tile"><label class="row">Auto-check &amp; update on startup <span class="spacer"></span><button type="button" role="switch" aria-checked="${state.autoUpdate}" id="toggle-auto-update" class="t3-switch ${state.autoUpdate ? 'is-on' : ''}"></button></label></div>
       <h3>Local settings</h3><div class="ds-tile"><div class="row"><b>Global Settings File</b><span class="spacer"></span><button id="general-reset-layout" class="ds-btn">Reset Layout</button></div><code>${esc(state.globalDir)}&#92;settings.json</code></div>`;
   } else if (state.settingsTab === 'about') {
     sBody = `<h3>App</h3><div class="ds-tile"><b>AIDE</b><p>${esc(state.version)}</p><p class="muted">GPL-3.0</p></div>`;
@@ -1089,7 +1423,11 @@ function render() {
     dialogTrigger = null;
   }
 
-  if (prevScroll !== undefined) {
+  if (forceScrollBottom) {
+    const el = document.getElementById('chat-scroll');
+    if (el) el.scrollTop = el.scrollHeight;
+    forceScrollBottom = false;
+  } else if (prevScroll !== undefined) {
     const el = document.getElementById('chat-scroll');
     if (el) el.scrollTop = prevScroll;
   }
@@ -1123,6 +1461,7 @@ async function sendPrompt() {
   state.promptDraft = '';
   pushMsg({ id: String(Date.now()), role: 'user', text, time: nowTime() });
   state.promptRunning = true;
+  forceScrollBottom = true;
   const turn: NonNullable<typeof activeTurn> = { dir: state.activeDir, thread, key, text: '' };
   activeTurn = turn;
   render();
@@ -1146,7 +1485,13 @@ async function sendPrompt() {
       if (!output || output === turn.text) return;
       turn.text = output;
       const view = document.getElementById('turn-progress');
-      if (view && threadKey() === turn.key) view.textContent = output;
+      if (view && threadKey() === turn.key) {
+        view.textContent = output;
+        const scroller = document.getElementById('chat-scroll');
+        if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
     } catch {
       // The final turn response reports provider failures.
     } finally {
@@ -1186,10 +1531,133 @@ function bindEvents(root: HTMLElement) {
     finally { updatingAntigravity = false; render(); }
   }, { signal: bindings?.signal });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-inspect-provider]').forEach(button => button.addEventListener('click', () => {
-    inspectedProvider = button.dataset.inspectProvider || '';
+  root.querySelectorAll<HTMLElement>('[data-inspect-provider]').forEach(el => el.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement)?.closest('[data-inst-toggle]')) return;
+    inspectedProvider = el.dataset.inspectProvider || '';
     render();
   }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-inst-toggle]').forEach(btn => btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const id = btn.dataset.instToggle!;
+    const inst = providerInstances.find(p => p.id === id);
+    if (!inst) return;
+    inst.enabled = !inst.enabled;
+    await saveProviderInstance(inst);
+  }, { signal: bindings?.signal }));
+  const toggleAddMenu = () => { addMenuOpen = !addMenuOpen; render(); };
+  root.querySelector('#t3-add-toggle')?.addEventListener('click', toggleAddMenu, { signal: bindings?.signal });
+  root.querySelector('#t3-add-provider-btn')?.addEventListener('click', toggleAddMenu, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLButtonElement>('[data-add-driver]').forEach(btn => btn.addEventListener('click', async () => {
+    const driver = btn.dataset.addDriver!;
+    try {
+      const created = await call<ProviderInstance>('AddProviderInstance', driver, '');
+      addMenuOpen = false;
+      inspectedProvider = created.id;
+      loadProviders(true);
+      toast(`Added ${created.display_name}`);
+    } catch (err) { toast(String(err), 'error'); }
+  }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-delete-inst]').forEach(btn => btn.addEventListener('click', async () => {
+    const id = btn.dataset.deleteInst!;
+    try {
+      await call('DeleteProviderInstance', id);
+      inspectedProvider = '';
+      loadProviders(true);
+      toast('Provider instance removed');
+    } catch (err) { toast(String(err), 'error'); }
+  }, { signal: bindings?.signal }));
+  root.querySelector('#t3-refresh-catalogs')?.addEventListener('click', async () => {
+    if (catalogsRefreshing) return;
+    catalogsRefreshing = true;
+    render();
+    try {
+      const resp = await call<CachedCatalogsResp>('RefreshAllCatalogs');
+      applyCachedCatalogs(resp);
+      providerCheckedAt = resp.updated_at || new Date().toISOString();
+      toast('Model catalogs refreshed');
+    } catch (err) { toast(String(err), 'error'); }
+    finally { catalogsRefreshing = false; render(); }
+  }, { signal: bindings?.signal });
+  const activeInst = () => {
+    const targetId = inspectedProvider || providerInstances[0]?.id;
+    return providerInstances.find(p => p.id === targetId);
+  };
+  root.querySelector<HTMLInputElement>('#inst-display-name')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.display_name = (e.currentTarget as HTMLInputElement).value.trim() || inst.driver;
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector('#inst-usage-toggle')?.addEventListener('click', () => {
+    const inst = activeInst(); if (!inst) return;
+    inst.usage_access = !inst.usage_access;
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#inst-binary-path')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.binary_path = (e.currentTarget as HTMLInputElement).value.trim();
+    void saveProviderInstance(inst).then(() => loadProviders(true));
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLSelectElement>('#inst-signin-method')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.sign_in_method = (e.currentTarget as HTMLSelectElement).value;
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#inst-server-url')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.server_url = (e.currentTarget as HTMLInputElement).value.trim();
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#inst-server-password')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.server_password = (e.currentTarget as HTMLInputElement).value;
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#inst-home-dir')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.home_dir = (e.currentTarget as HTMLInputElement).value.trim();
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector<HTMLInputElement>('#inst-custom-models')?.addEventListener('change', e => {
+    const inst = activeInst(); if (!inst) return;
+    inst.custom_models = [...new Set((e.currentTarget as HTMLInputElement).value.split(',').map(m => m.trim()).filter(m => /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,140}$/.test(m)))];
+    customModels[inst.driver] = inst.custom_models;
+    localStorage.setItem('aide.customModels', JSON.stringify(customModels));
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal });
+  root.querySelector('#inst-add-env')?.addEventListener('click', () => {
+    const inst = activeInst(); if (!inst) return;
+    inst.env = [...(inst.env || []), { name: '', value: '', sensitive: true }];
+    render();
+  }, { signal: bindings?.signal });
+  root.querySelectorAll<HTMLInputElement>('[data-env-name]').forEach(inp => inp.addEventListener('change', () => {
+    const inst = activeInst(); if (!inst || !inst.env) return;
+    const idx = Number(inp.dataset.envName);
+    inst.env[idx].name = inp.value.trim();
+    void saveProviderInstance(inst, false);
+  }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLInputElement>('[data-env-val]').forEach(inp => inp.addEventListener('change', () => {
+    const inst = activeInst(); if (!inst || !inst.env) return;
+    const idx = Number(inp.dataset.envVal);
+    inst.env[idx].value = inp.value;
+    void saveProviderInstance(inst, false);
+  }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-env-secret]').forEach(btn => btn.addEventListener('click', () => {
+    const inst = activeInst(); if (!inst || !inst.env) return;
+    const idx = Number(btn.dataset.envSecret);
+    inst.env[idx].sensitive = !inst.env[idx].sensitive;
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal }));
+  root.querySelectorAll<HTMLButtonElement>('[data-env-del]').forEach(btn => btn.addEventListener('click', () => {
+    const inst = activeInst(); if (!inst || !inst.env) return;
+    const idx = Number(btn.dataset.envDel);
+    inst.env.splice(idx, 1);
+    void saveProviderInstance(inst);
+  }, { signal: bindings?.signal }));
+  root.querySelector('#toggle-auto-update')?.addEventListener('click', () => {
+    state.autoUpdate = !state.autoUpdate;
+    void persistSettings();
+    render();
+  }, { signal: bindings?.signal });
   const pluginSearch = root.querySelector<HTMLInputElement>('#plugin-search');
   const pluginCard = root.querySelector<HTMLElement>('#plugin-mcp');
   const pluginEmpty = root.querySelector<HTMLElement>('#plugin-empty');
@@ -1533,7 +2001,7 @@ function bindEvents(root: HTMLElement) {
     } catch (error) { toast(String(error), 'error'); }
     finally { providerPackageBusy = ''; render(); }
   }, { signal: bindings?.signal }));
-  root.querySelector('#rescan-providers')?.addEventListener('click', () => { providerScan = undefined; loadProviders(); }, { signal: bindings?.signal });
+  root.querySelector('#rescan-providers')?.addEventListener('click', () => { loadProviders(true); }, { signal: bindings?.signal });
   root.querySelectorAll<HTMLButtonElement>('[data-toggle-provider]').forEach(button => button.addEventListener('click', () => {
     const id = button.dataset.toggleProvider!;
     if (configuredProviders.has(id)) configuredProviders.delete(id);

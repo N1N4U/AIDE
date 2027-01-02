@@ -28,17 +28,21 @@ type Panels struct {
 type Settings struct {
 	Mode             string `json:"mode"`
 	PermissionMode   string `json:"permission_mode"`
+	AutoUpdate       *bool  `json:"auto_update,omitempty"`
 	SidebarCollapsed bool   `json:"sidebar_collapsed"`
 	SideTab          string `json:"side_tab"`
 	Panels           Panels `json:"panels"`
 	Layout           Layout `json:"layout"`
 }
 
+func boolPtr(b bool) *bool { return &b }
+
 // Default returns sensible default global settings.
 func Default() Settings {
 	return Settings{
 		Mode:             "chat",
 		PermissionMode:   "supervised",
+		AutoUpdate:       boolPtr(true),
 		SidebarCollapsed: false,
 		SideTab:          "terminal",
 		Panels: Panels{
@@ -85,6 +89,9 @@ func clamp(s Settings) Settings {
 	}
 	if s.Layout.EditorRatio < 0.22 || s.Layout.EditorRatio > 0.85 {
 		s.Layout.EditorRatio = def.Layout.EditorRatio
+	}
+	if s.AutoUpdate == nil {
+		s.AutoUpdate = boolPtr(true)
 	}
 	return s
 }

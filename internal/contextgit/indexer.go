@@ -40,6 +40,7 @@ var sourceExts = map[string]string{
 	".cpp":  "cpp",
 	".h":    "c",
 	".hpp":  "cpp",
+	".md":   "md",
 }
 
 var (
@@ -247,7 +248,14 @@ func extractSymbolsAndImports(path, lang string) ([]string, []string) {
 			continue
 		}
 		switch lang {
-		case "go":
+		case "md":
+		if strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") {
+			h := strings.TrimSpace(strings.TrimLeft(line, "#"))
+			if h != "" && len(h) <= 60 {
+				syms = append(syms, h)
+			}
+		}
+	case "go":
 			if m := reGoFunc.FindStringSubmatch(line); len(m) > 1 {
 				syms = append(syms, m[1])
 			} else if m := reGoType.FindStringSubmatch(line); len(m) > 1 {

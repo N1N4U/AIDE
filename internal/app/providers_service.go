@@ -1,0 +1,239 @@
+package app
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/N1N4U/AIDE/internal/codespace"
+	"github.com/N1N4U/AIDE/internal/providers"
+)
+
+type catalogCacheFile struct {
+	UpdatedAt string                       `json:"updated_at"`
+	Catalogs  map[string]providers.Catalog `json:"catalogs"`
+}
+
+var (
+	catalogMu        sync.RWMutex
+	catalogMem       = map[string]providers.Catalog{}
+	catalogUpdatedAt string
+	catalogLoaded    bool
+	prefetchOnce     sync.Once
+	lastProbeAt      string
+)
+
+func catalogCachePath() (string, error) {
+	dir, err := codespace.GlobalDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "catalog-cache.json"), nil
+}
+
+func ensureCatalogDiskLoaded() {
+	catalogMu.Lock()
+	defer catalogMu.Unlock()
+	if catalogLoaded {
+		return
+	}
+	catalogLoaded = true
+	p, err := catalogCachePath()
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var file catalogCacheFile
+	if json.Unmarshal(data, &file) == nil && file.Catalogs != nil {
+		catalogMem = file.Catalogs
+		catalogUpdatedAt = file.UpdatedAt
+	}
+}
+
+func saveCatalogDisk(updatedAt string, snapshot map[string]providers.Catalog) {
+	p, err := catalogCachePath()
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if data, err := json.MarshalIndent(catalogCacheFile{UpdatedAt: updatedAt, Catalogs: snapshot}, "", "  "); err == nil {
+		_ = os.WriteFile(p, append(data, '\n'), 0o600)
+	}
+}
+
+// StartCatalogPrefetch spawns a one-shot background goroutine on app startup that
+// fetches model catalogs for all installed providers concurrently, stores them in
+// memory and catalog-cache.json, and exits cleanly once finished.
+func (s *Service) StartCatalogPrefetch() {
+	prefetchOnce.Do(func() {
+		ensureCatalogDiskLoaded()
+		go func() {
+			s.refreshAllCatalogsSync()
+		}()
+	})
+}
+
+func (s *Service) refreshAllCatalogsSync() map[string]providers.Catalog {
+	ensureCatalogDiskLoaded()
+	detected := providers.DetectAll()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	results := map[string]providers.Catalog{}
+
+	for _, info := range detected {
+		if !info.Installed && info.ID != "claude" && info.ID != "gemini" {
+			continue
+		}
+		wg.Add(1)
+		go func(driver string) {
+			defer wg.Done()
+			cat, err := providers.DiscoverModels(driver)
+			if err != nil || len(cat.Models) == 0 {
+				return
+			}
+			mu.Lock()
+			results[driver] = cat
+			mu.Unlock()
+		}(info.ID)
+	}
+	wg.Wait()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	catalogMu.Lock()
+	for k, v := range results {
+		catalogMem[k] = v
+	}
+	catalogUpdatedAt = now
+	snapshot := make(map[string]providers.Catalog, len(catalogMem))
+	for k, v := range catalogMem {
+		snapshot[k] = v
+	}
+	lastProbeAt = now
+	catalogMu.Unlock()
+
+	saveCatalogDisk(now, snapshot)
+	return snapshot
+}
+
+// CachedCatalogsResponse returns pre-fetched model catalogs without blocking on CLIs.
+type CachedCatalogsResponse struct {
+	UpdatedAt string                       `json:"updated_at"`
+	Catalogs  map[string]providers.Catalog `json:"catalogs"`
+}
+
+func (s *Service) GetCachedCatalogs() CachedCatalogsResponse {
+	ensureCatalogDiskLoaded()
+	catalogMu.RLock()
+	defer catalogMu.RUnlock()
+	out := make(map[string]providers.Catalog, len(catalogMem))
+	for k, v := range catalogMem {
+		out[k] = v
+	}
+	return CachedCatalogsResponse{
+		UpdatedAt: catalogUpdatedAt,
+		Catalogs:  out,
+	}
+}
+
+func (s *Service) RefreshAllCatalogs() CachedCatalogsResponse {
+	snap := s.refreshAllCatalogsSync()
+	catalogMu.RLock()
+	updated := catalogUpdatedAt
+	catalogMu.RUnlock()
+	return CachedCatalogsResponse{
+		UpdatedAt: updated,
+		Catalogs:  snap,
+	}
+}
+
+// ProviderInstancesResponse bundles all configured instances + probe timestamp.
+type ProviderInstancesResponse struct {
+	Instances   []providers.InstanceView `json:"instances"`
+	CheckedAt   string                   `json:"checked_at"`
+	Environment string                   `json:"environment"`
+}
+
+func (s *Service) ListProviderInstances() (ProviderInstancesResponse, error) {
+	ensureCatalogDiskLoaded()
+	instances, err := providers.LoadInstances()
+	if err != nil {
+		return ProviderInstancesResponse{}, err
+	}
+	detectedMap := map[string]providers.Info{}
+	for _, info := range providers.DetectAll() {
+		detectedMap[info.ID] = info
+	}
+	catalogMu.RLock()
+	cats := make(map[string]providers.Catalog, len(catalogMem))
+	for k, v := range catalogMem {
+		cats[k] = v
+	}
+	checkedAt := lastProbeAt
+	catalogMu.RUnlock()
+	if checkedAt == "" {
+		checkedAt = time.Now().UTC().Format(time.RFC3339)
+		catalogMu.Lock()
+		lastProbeAt = checkedAt
+		catalogMu.Unlock()
+	}
+
+	views := make([]providers.InstanceView, 0, len(instances))
+	for _, inst := range instances {
+		info := detectedMap[inst.Driver]
+		_, isDef := providers.DriverInfo(inst.ID)
+		v := providers.InstanceView{
+			Instance:            inst,
+			Binary:              info.Binary,
+			Protocol:            info.Protocol,
+			Installed:           info.Installed,
+			ResolvedPath:        info.Path,
+			Version:             info.Version,
+			SupportsResume:      info.SupportsResume,
+			SupportsApprovals:   info.SupportsApprovals,
+			SupportsCatalog:     info.SupportsCatalog,
+			SupportsEffort:      info.SupportsEffort,
+			SupportsPermissions: info.SupportsPermissions,
+			IsDefault:           isDef,
+		}
+		if inst.BinaryPath != "" {
+			if _, statErr := os.Stat(inst.BinaryPath); statErr == nil {
+				v.Installed = true
+				v.ResolvedPath = inst.BinaryPath
+			}
+		}
+		if cat, ok := cats[inst.ID]; ok {
+			v.ModelCount = len(cat.Models)
+			v.Account = cat.Account
+		} else if cat, ok := cats[inst.Driver]; ok {
+			v.ModelCount = len(cat.Models)
+			v.Account = cat.Account
+		}
+		views = append(views, v)
+	}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "Local"
+	}
+	return ProviderInstancesResponse{
+		Instances:   views,
+		CheckedAt:   checkedAt,
+		Environment: host,
+	}, nil
+}
+
+func (s *Service) SaveProviderInstance(inst providers.Instance) (providers.Instance, error) {
+	return providers.UpsertInstance(inst)
+}
+
+func (s *Service) AddProviderInstance(driver, displayName string) (providers.Instance, error) {
+	return providers.AddInstance(driver, displayName)
+}
+
+func (s *Service) DeleteProviderInstance(id string) error {
+	return providers.DeleteInstance(id)
+}
