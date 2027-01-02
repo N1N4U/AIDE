@@ -23,7 +23,15 @@ func EncodeIndexTOON(nodes []contextgit.Node) string {
 		if cp == "" {
 			cp = "-"
 		}
-		fmt.Fprintf(&b, "  %s,%s,%d,%s,%s\n", n.ID, n.Status, len(n.Files), deps, cp)
+		fileInfo := fmt.Sprintf("%d", len(n.Files))
+		if len(n.Files) > 0 {
+			sample := n.Files
+			if len(sample) > 3 {
+				sample = sample[:3]
+			}
+			fileInfo = fmt.Sprintf("%d(%s)", len(n.Files), strings.Join(sample, ";"))
+		}
+		fmt.Fprintf(&b, "  %s,%s,%s,%s,%s\n", n.ID, n.Status, fileInfo, deps, cp)
 	}
 	return b.String()
 }

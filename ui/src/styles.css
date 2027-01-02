@@ -1280,3 +1280,49 @@ button { cursor: pointer; user-select: none; }
 .t3-prov-icon-btn:hover { color:var(--theme-text-strong); background:var(--ds-hover); border-color:var(--ds-border); }
 .t3-prov-icon-btn.is-danger:hover { color:var(--theme-red); }
 .t3-add-menu { display:flex; flex-wrap:wrap; gap:6px; padding:8px; margin-top:4px; border:1px solid var(--ds-border); border-radius:8px; background:var(--theme-bg-surface); }
+/* Continue-style composer border states (idle white / working animated RGB / done green) */
+@keyframes aideRgbBorder {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+.composer-card {
+  position: relative;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  transition: border-color .22s ease, box-shadow .22s ease;
+}
+.composer-card.is-working {
+  border-color: transparent !important;
+  box-shadow: 0 0 18px rgba(51, 27, 190, 0.28);
+}
+.composer-card.is-working::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: repeating-linear-gradient(
+    101.79deg,
+    #1BBE84 0%,
+    #331BBE 16%,
+    #BE1B55 33%,
+    #A6BE1B 55%,
+    #BE1B55 67%,
+    #331BBE 85%,
+    #1BBE84 99%
+  );
+  background-size: 200% 200%;
+  animation: aideRgbBorder 5s linear infinite;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.composer-card.is-done {
+  border-color: #1BBE84 !important;
+  box-shadow: 0 0 14px rgba(27, 190, 132, 0.28);
+}
+.turn-activity-list { display:flex; flex-direction:column; gap:3px; padding:6px 2px 2px; font-family:var(--font-mono); font-size:11.5px; }
+.turn-activity-item { display:flex; align-items:center; gap:6px; padding:2px 6px; border-radius:5px; background:var(--ds-subtle); color:var(--ds-text-secondary); word-break:break-all; }
+.act-add { color:#22c55e; font-weight:600; }
+.act-del { color:#ef4444; font-weight:600; }
+.act-cmd { color:var(--theme-blue); font-weight:600; }

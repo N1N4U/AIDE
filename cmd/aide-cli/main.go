@@ -38,6 +38,8 @@ func main() {
 		err = cmdStatus(args)
 	case "checkpoint":
 		err = cmdCheckpoint(args)
+	case "index":
+		err = cmdIndex(args)
 	case "snapshot":
 		err = cmdSnapshot(args)
 	case "rules":
@@ -67,6 +69,7 @@ Commands:
   relocate   [-dir .]                     Re-register a moved codespace by UUID
   list                                    List registered codespaces
   status     [-dir .]                     Show drift, nodes, and rules summary
+  index      [-dir .]                     Auto-index Context Git graph nodes & edges
   checkpoint [-dir .] [-m MSG] [-verify a,b]  Record a Context Git checkpoint
   snapshot   [-dir .] [-stage STAGE]      Build .ai/snapshot.md and index.toon
   rules      [-dir .]                     Print effective merged rules
@@ -92,7 +95,43 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Match desktop InitCodespace: baseline checkpoint, auto-index, snapshot, and default thread.
+	if _, statErr := os.Stat(*dir + "/.ai/checkpoints/files.json"); os.IsNotExist(statErr) {
+		_, _ = contextgit.Checkpoint(*dir, "initial baseline", nil)
+	}
+	if nodes, _ := contextgit.ListNodes(*dir); len(nodes) == 0 {
+		if _, idxErr := contextgit.AutoIndex(*dir); idxErr == nil {
+			nodes, _ = contextgit.ListNodes(*dir)
+			_, _ = lean.WriteIndexAndNodes(*dir, nodes)
+			eff, _ := rules.Load(*dir)
+			_, _ = lean.BuildSnapshot(*dir, meta, eff.Body, "", nodes)
+		}
+	}
+	if _, terr := contextgit.ListThreads(*dir); terr == nil {
+		if threads, _ := contextgit.ListThreads(*dir); len(threads) == 0 {
+			_, _ = contextgit.CreateThread(*dir, "default", "New Thread", nil)
+		}
+	}
 	return printJSON(meta)
+}
+
+func cmdIndex(args []string) error {
+	fs := flag.NewFlagSet("index", flag.ContinueOnError)
+	dir := fs.String("dir", ".", "codespace directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rep, err := contextgit.AutoIndex(*dir)
+	if err != nil {
+		return err
+	}
+	nodes, _ := contextgit.ListNodes(*dir)
+	_, _ = lean.WriteIndexAndNodes(*dir, nodes)
+	if meta, merr := codespace.ReadMeta(*dir); merr == nil {
+		eff, _ := rules.Load(*dir)
+		_, _ = lean.BuildSnapshot(*dir, meta, eff.Body, "", nodes)
+	}
+	return printJSON(rep)
 }
 
 func cmdRelocate(args []string) error {

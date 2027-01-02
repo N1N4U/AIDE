@@ -14,6 +14,7 @@ import (
 	"github.com/N1N4U/AIDE/internal/contextgit"
 	"github.com/N1N4U/AIDE/internal/providers"
 	"github.com/N1N4U/AIDE/internal/router"
+	"github.com/N1N4U/AIDE/internal/rules"
 	"github.com/N1N4U/AIDE/internal/settings"
 	"github.com/google/uuid"
 )
@@ -230,20 +231,100 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		fmt.Fprintf(&input, "\n\nThread handoff\n%s", data)
 	}
 	metaPath, _ := threadPath(thread, "meta.json")
+	activeNodeSet := map[string]bool{}
+	var activeNodeOrder []string
+	addNodeID := func(nid string) {
+		if validThread.MatchString(nid) && !activeNodeSet[nid] {
+			activeNodeSet[nid] = true
+			activeNodeOrder = append(activeNodeOrder, nid)
+		}
+	}
+	// Walk ParentID chain (up to depth 4, cycle-guarded) so subthreads inherit
+	// parent handoff, recent parent messages, and active nodes.
+	var currentMeta contextgit.ThreadMeta
 	if data, err := root.ReadFile(metaPath); err == nil {
-		var meta contextgit.ThreadMeta
-		if json.Unmarshal(data, &meta) == nil {
-			budget := 16000
-			for _, node := range meta.ActiveNodes {
-				if !validThread.MatchString(node) {
-					continue
+		if json.Unmarshal(data, &currentMeta) == nil {
+			for _, nid := range currentMeta.ActiveNodes {
+				addNodeID(nid)
+			}
+		}
+	}
+	seenParents := map[string]bool{thread: true}
+	parentID := currentMeta.ParentID
+	for depth := 0; parentID != "" && depth < 4 && !seenParents[parentID]; depth++ {
+		seenParents[parentID] = true
+		pMetaPath, perr := threadPath(parentID, "meta.json")
+		if perr != nil {
+			break
+		}
+		pData, perr := root.ReadFile(pMetaPath)
+		if perr != nil {
+			break
+		}
+		var pMeta contextgit.ThreadMeta
+		if json.Unmarshal(pData, &pMeta) != nil {
+			break
+		}
+		for _, nid := range pMeta.ActiveNodes {
+			addNodeID(nid)
+		}
+		if pHandoffPath, herr := threadPath(parentID, "handoff.md"); herr == nil {
+			if hd, rerr := root.ReadFile(pHandoffPath); rerr == nil && len(hd) > 0 && len(hd) <= 6000 {
+				fmt.Fprintf(&input, "\n\nInherited parent thread handoff (%s)\n%s", pMeta.Title, hd)
+			}
+		}
+		if pMsgs, merr := s.LoadThreadMessages(dir, parentID); merr == nil && len(pMsgs) > 0 {
+			startP := len(pMsgs)
+			for pBudget := 6000; startP > 0; {
+				pBudget -= len(pMsgs[startP-1].Text)
+				if pBudget < 0 {
+					break
 				}
-				content, err := root.ReadFile(".ai/graph/nodes/" + node + ".md")
-				if err == nil && len(content) <= budget {
-					fmt.Fprintf(&input, "\n\nContext node %s\n%s", node, content)
-					budget -= len(content)
+				startP--
+			}
+			if startP < len(pMsgs) {
+				fmt.Fprintf(&input, "\n\nInherited parent thread context (%s)", pMeta.Title)
+				for _, pm := range pMsgs[startP:] {
+					fmt.Fprintf(&input, "\n[%s] %s", pm.Role, pm.Text)
 				}
 			}
+		}
+		parentID = pMeta.ParentID
+	}
+	// Auto-populate ActiveNodes from workspace drift and prompt keywords so node bodies
+	// reach the prompt even when ActiveNodes was not manually set on the thread.
+	if allNodes, nerr := contextgit.ListNodes(dir); nerr == nil && len(allNodes) > 0 {
+		driftFiles := map[string]bool{}
+		if dr, derr := contextgit.DetectDrift(dir); derr == nil {
+			for _, f := range append(append([]string(nil), dr.Added...), dr.Modified...) {
+				driftFiles[f] = true
+			}
+		}
+		promptLower := strings.ToLower(prompt)
+		for _, n := range allNodes {
+			matched := false
+			if len(n.ID) >= 3 && strings.Contains(promptLower, strings.ToLower(n.ID)) {
+				matched = true
+			}
+			if !matched {
+				for _, nf := range n.Files {
+					if driftFiles[nf] {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				addNodeID(n.ID)
+			}
+		}
+	}
+	budget := 16000
+	for _, node := range activeNodeOrder {
+		content, err := root.ReadFile(".ai/graph/nodes/" + node + ".md")
+		if err == nil && len(content) <= budget {
+			fmt.Fprintf(&input, "\n\nContext node %s\n%s", node, content)
+			budget -= len(content)
 		}
 	}
 	contextEnd := input.Len()
@@ -351,9 +432,20 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		providerDriver = providerInst.Driver
 	}
 	if providerDriver == "antigravity" {
-		selection := providers.ACPSelection{Model: model, Effort: effort, OnSession: func(id string) {
-			antigravitySession = id
-		}}
+		selection := providers.ACPSelection{
+			Model:  model,
+			Effort: effort,
+			OnSession: func(id string) {
+				antigravitySession = id
+			},
+			OnActivity: func(item string) {
+				active.mu.Lock()
+				if len(active.activity) < 80 {
+					active.activity = append(active.activity, item)
+				}
+				active.mu.Unlock()
+			},
+		}
 		if hasProviderInst {
 			selection.BinaryPath = providerInst.BinaryPath
 			selection.Env = providers.BuildProcessEnv(providerInst)
@@ -445,11 +537,33 @@ func (s *Service) RunThreadTurn(dir, thread, provider, role, prompt, model, effo
 		result.Warning = strings.TrimSpace(result.Warning + " Automatic checkpoint skipped: " + baselineErr.Error())
 	} else {
 		drift, err := contextgit.DetectDrift(dir)
+		var cpID string
+		var changed []string
 		if err == nil && len(drift.Added)+len(drift.Modified)+len(drift.Deleted) > 0 {
-			_, err = s.Checkpoint(dir, "Workspace changes observed during "+provider+"/"+role+" turn", nil)
+			changed = append(append([]string(nil), drift.Added...), drift.Modified...)
+			cp, cerr := s.Checkpoint(dir, "Workspace changes observed during "+provider+"/"+role+" turn", nil)
+			err = cerr
+			if cerr == nil {
+				cpID = cp.ID
+			}
 		}
 		if err != nil {
 			result.Warning = strings.TrimSpace(result.Warning + " Checkpoint failed: " + err.Error())
+		}
+		// Enforce rules gate on normal chat turns when strict: true is configured.
+		if eff, rerr := rules.Load(dir); rerr == nil && eff.Strict && len(changed) > 0 {
+			stage := role
+			if stage == "" {
+				stage = "code"
+			}
+			gate := rules.VerifyGate(eff, stage, rules.GateEvidence{
+				Summary:      output,
+				ChangedFiles: changed,
+				CheckpointID: cpID,
+			})
+			if !gate.Passed {
+				result.Warning = strings.TrimSpace(result.Warning + " Rules gate (" + stage + "): " + gate.Message)
+			}
 		}
 	}
 	return result, nil

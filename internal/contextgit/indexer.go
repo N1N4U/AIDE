@@ -56,12 +56,15 @@ var (
 	reNodeIDClean = regexp.MustCompile(`[^a-z0-9_-]+`)
 )
 
+const autoIndexMarker = "<!-- aide-auto-index -->"
+
 type scannedGroup struct {
-	id      string
-	relDir  string
-	files   []string
-	symbols []string
-	imports []string
+	id       string
+	relDir   string
+	files    []string
+	symbols  []string
+	imports  []string
+	excerpts []string
 }
 
 func dirToNodeID(relDir string) string {
@@ -122,9 +125,12 @@ func AutoIndex(root string) (IndexReport, error) {
 			groups[id] = g
 		}
 		g.files = append(g.files, rel)
-		syms, imps := extractSymbolsAndImports(path, lang)
+		syms, imps, excerpt := extractSymbolsAndImports(path, lang)
 		g.symbols = append(g.symbols, syms...)
 		g.imports = append(g.imports, imps...)
+		if excerpt != "" && len(g.excerpts) < 4 {
+			g.excerpts = append(g.excerpts, filepath.Base(rel)+": "+excerpt)
+		}
 		return nil
 	})
 	if err != nil {
@@ -175,18 +181,25 @@ func AutoIndex(root string) (IndexReport, error) {
 		sort.Strings(deps)
 
 		existing, readErr := GetNode(root, id)
+		isCustomNote := readErr == nil && strings.TrimSpace(existing.Body) != "" && !strings.Contains(existing.Body, autoIndexMarker)
 		body := ""
-		if readErr == nil && strings.TrimSpace(existing.Body) != "" {
+		if isCustomNote {
 			body = existing.Body
 			report.PreservedNotes++
 			report.NodesUpdated++
 		} else {
 			var b strings.Builder
-			fmt.Fprintf(&b, "# %s\n\n", id)
+			fmt.Fprintf(&b, "%s\n# %s\n\n", autoIndexMarker, id)
 			fmt.Fprintf(&b, "- Directory: `%s`\n", g.relDir)
 			fmt.Fprintf(&b, "- Files: %d\n", len(g.files))
 			if len(g.symbols) > 0 {
 				fmt.Fprintf(&b, "- Symbols: `%s`\n", strings.Join(g.symbols, "`, `"))
+			}
+			if len(g.excerpts) > 0 {
+				b.WriteString("\n## Excerpts\n")
+				for _, ex := range g.excerpts {
+					fmt.Fprintf(&b, "- %s\n", ex)
+				}
 			}
 			body = b.String()
 			if readErr == nil {
@@ -230,32 +243,40 @@ func AutoIndex(root string) (IndexReport, error) {
 	return report, nil
 }
 
-func extractSymbolsAndImports(path, lang string) ([]string, []string) {
+func extractSymbolsAndImports(path, lang string) ([]string, []string, string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil
+		return nil, nil, ""
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 32*1024), 512*1024)
 
 	var syms, imps []string
+	var excerptParts []string
 	lineNum := 0
 	for sc.Scan() && lineNum < 600 {
 		lineNum++
-		line := strings.TrimSpace(sc.Text())
+		raw := sc.Text()
+		if lineNum == 1 {
+			raw = strings.TrimPrefix(raw, "\uFEFF")
+			raw = strings.TrimPrefix(raw, "\xEF\xBB\xBF")
+		}
+		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		switch lang {
 		case "md":
-		if strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") {
-			h := strings.TrimSpace(strings.TrimLeft(line, "#"))
-			if h != "" && len(h) <= 60 {
-				syms = append(syms, h)
+			if strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") {
+				h := strings.TrimSpace(strings.TrimLeft(line, "#"))
+				if h != "" && len(h) <= 60 {
+					syms = append(syms, h)
+				}
+			} else if len(excerptParts) < 3 && !strings.HasPrefix(line, "```") && !strings.HasPrefix(line, "<!--") {
+				excerptParts = append(excerptParts, line)
 			}
-		}
-	case "go":
+		case "go":
 			if m := reGoFunc.FindStringSubmatch(line); len(m) > 1 {
 				syms = append(syms, m[1])
 			} else if m := reGoType.FindStringSubmatch(line); len(m) > 1 {
@@ -296,7 +317,11 @@ func extractSymbolsAndImports(path, lang string) ([]string, []string) {
 			}
 		}
 	}
-	return syms, imps
+	excerpt := strings.Join(excerptParts, " ")
+	if len(excerpt) > 180 {
+		excerpt = excerpt[:177] + "..."
+	}
+	return syms, imps, excerpt
 }
 
 func uniqueSorted(items []string, limit int) []string {

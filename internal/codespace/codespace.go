@@ -229,7 +229,29 @@ func Init(root string, name string, reg *Registry) (Meta, error) {
 			return Meta{}, err
 		}
 	}
+	_ = ensureAgentsStub(absRoot, m.Name)
 	return m, nil
+}
+
+// ensureAgentsStub writes a compact AGENTS.md guide (only if missing) so standalone
+// AI CLIs opened in this folder automatically discover AIDE's .ai/ context.
+func ensureAgentsStub(absRoot, name string) error {
+	p := filepath.Join(absRoot, "AGENTS.md")
+	if _, err := os.Stat(p); err == nil {
+		return nil
+	}
+	stub := fmt.Sprintf(`<!-- AIDE:BEGIN -->
+# %s — Agent Instructions (AIDE)
+
+This repository uses AIDE's portable Context Git under `+"`.ai/`"+`.
+
+1. Read `+"`.ai/snapshot.md`"+` first for the codespace summary, rules, and compact graph index.
+2. Read `+"`.ai/index.toon`"+` and relevant `+"`.ai/graph/nodes/<id>.md`"+` files before editing.
+3. Follow `+"`.ai/rules.md`"+` (workflow stages & verification gates).
+4. Optional MCP server: run `+"`aide-cli mcp -dir .`"+` for live tools (`+"`aide_snapshot`"+`, `+"`aide_get_node`"+`, `+"`aide_index_graph`"+`, `+"`aide_checkpoint`"+`).
+<!-- AIDE:END -->
+`, name)
+	return os.WriteFile(p, []byte(stub), 0o644)
 }
 
 // Relocate reads the portable UUID from a moved project folder and updates the global registry.

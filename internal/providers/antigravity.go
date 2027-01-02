@@ -45,6 +45,7 @@ type ACPSelection struct {
 	BinaryPath   string
 	Env          []string
 	OnSession    func(string)
+	OnActivity   func(string)
 }
 
 // RunAntigravity uses the official local agy runtime and ACP v1 over stdio.
@@ -107,11 +108,27 @@ func runACP(ctx context.Context, out io.Reader, in io.Writer, dir, prompt string
 				var event struct {
 					Update struct {
 						SessionUpdate string
+						Title         string
+						Kind          string
+						Status        string
 						Content       struct{ Type, Text string }
 					}
 				}
-				if forward && json.Unmarshal(msg.Params, &event) == nil && event.Update.SessionUpdate == "agent_message_chunk" && event.Update.Content.Type == "text" {
-					onText(event.Update.Content.Text)
+				if forward && json.Unmarshal(msg.Params, &event) == nil {
+					if event.Update.SessionUpdate == "agent_message_chunk" && event.Update.Content.Type == "text" {
+						onText(event.Update.Content.Text)
+					} else if selection.OnActivity != nil && (event.Update.SessionUpdate == "tool_call" || event.Update.SessionUpdate == "tool_call_update") {
+						title := strings.TrimSpace(event.Update.Title)
+						if title != "" && (event.Update.SessionUpdate == "tool_call" || event.Update.Status == "completed" || event.Update.Status == "failed") {
+							prefix := ""
+							if event.Update.Status == "failed" {
+								prefix = "Failed: "
+							} else if event.Update.Kind != "" {
+								prefix = strings.ToUpper(event.Update.Kind[:1]) + event.Update.Kind[1:] + " "
+							}
+							selection.OnActivity(prefix + title)
+						}
+					}
 				}
 			case msg.Method == "session/request_permission" && len(msg.ID) > 0:
 				var params struct {

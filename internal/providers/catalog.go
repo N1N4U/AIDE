@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -28,17 +29,43 @@ type Catalog struct {
 var catalogID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,180}$`)
 
 func DiscoverModels(provider string) (Catalog, error) {
+	if inst, ok := GetInstance(provider); ok {
+		return DiscoverModelsForInstance(inst)
+	}
+	return discoverModelsWith(provider, "", nil)
+}
+
+// DiscoverModelsForInstance fetches the live model catalog using an instance's
+// own binary path, home/profile directory, and environment variables (so Free/Pro/Max
+// accounts on the same provider driver get distinct cached catalogs).
+func DiscoverModelsForInstance(inst Instance) (Catalog, error) {
+	return discoverModelsWith(inst.Driver, inst.BinaryPath, BuildProcessEnv(inst))
+}
+
+func discoverModelsWith(provider, binaryOverride string, env []string) (Catalog, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	switch provider {
 	case "codex":
-		return codexCatalog(ctx)
+		return codexCatalog(ctx, binaryOverride, env)
 	case "opencode", "antigravity":
 		command := provider
 		if provider == "antigravity" {
 			command = "agy"
 		}
+		if binaryOverride != "" {
+			if _, err := os.Stat(binaryOverride); err == nil {
+				command = binaryOverride
+			}
+		} else if _, err := exec.LookPath(command); err != nil {
+			if fb := fallbackBinaryPath(provider); fb != "" {
+				command = fb
+			}
+		}
 		cmd := exec.CommandContext(ctx, command, "models")
+		if len(env) > 0 {
+			cmd.Env = env
+		}
 		proc.HideWindow(cmd)
 		data, err := cmd.Output()
 		if err != nil {
@@ -100,8 +127,21 @@ func DiscoverModels(provider string) (Catalog, error) {
 	}
 }
 
-func codexCatalog(ctx context.Context) (Catalog, error) {
-	cmd := exec.CommandContext(ctx, "codex", "app-server")
+func codexCatalog(ctx context.Context, binaryOverride string, env []string) (Catalog, error) {
+	command := "codex"
+	if binaryOverride != "" {
+		if _, err := os.Stat(binaryOverride); err == nil {
+			command = binaryOverride
+		}
+	} else if _, err := exec.LookPath(command); err != nil {
+		if fb := fallbackBinaryPath("codex"); fb != "" {
+			command = fb
+		}
+	}
+	cmd := exec.CommandContext(ctx, command, "app-server")
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	proc.HideWindow(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {

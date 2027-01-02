@@ -29,7 +29,7 @@ func TestEncodeTOONAndSnapshot(t *testing.T) {
 	if !strings.Contains(snap, "nodes[1]{id,status,files,deps,checkpoint}:") {
 		t.Fatalf("snapshot missing TOON index header:\n%s", snap)
 	}
-	if !strings.Contains(snap, "auth,fresh,2,db,cp_0001") {
+	if !strings.Contains(snap, "auth,fresh,2(a.go;b.go),db,cp_0001") {
 		t.Fatalf("snapshot missing auth TOON row:\n%s", snap)
 	}
 }

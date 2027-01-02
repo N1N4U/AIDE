@@ -263,6 +263,16 @@ let startupUpdateRan = false;
 let forceScrollBottom = false;
 let addMenuOpen = false;
 let catalogsRefreshing = false;
+let turnJustFinished = false;
+let turnDoneTimer: number | undefined;
+
+function renderActivityLine(item: string): string {
+  const escaped = esc(item);
+  return escaped
+    .replace(/^((?:Run|Ran|Bash|Shell|Exec|Failed:)\s+)/, '<span class="act-cmd">$1</span>')
+    .replace(/(\+\d+)/g, '<span class="act-add">$1</span>')
+    .replace(/(-\d+)/g, '<span class="act-del">$1</span>');
+}
 
 function driverCatalogKey(id: string): string {
   const inst = providerInstances.find(p => p.id === id);
@@ -777,7 +787,7 @@ function renderChatPane(): string {
               <span class="ds-badge">${esc(m.agentRole || 'coder')}</span>
               <span>${esc(m.time)}</span>
             </div>
-            ${m.activity?.length ? `<details class="turn-activity"><summary>Activity (${m.activity.length})</summary>${m.activity.map(item => `<div>${esc(item)}</div>`).join('')}</details>` : ''}
+            ${m.activity?.length ? `<details class="turn-activity"><summary>Activity (${m.activity.length})</summary><div class="turn-activity-list">${m.activity.map(item => `<div class="turn-activity-item">${renderActivityLine(item)}</div>`).join('')}</div></details>` : ''}
             <div class="msg-bubble markdown">${m.provider === 'codex' && /Current user request|Reading additional input from stdin/.test(m.text) && /approval request failed|tokens used/.test(m.text) ? `<details><summary>Older Codex CLI transcript</summary>${renderMarkdown(m.text)}</details>` : renderMarkdown(m.text)}</div>
           </div>
         `).join('')}
@@ -786,7 +796,7 @@ function renderChatPane(): string {
       </div>
 
       <div class="composer-wrap">
-        <div class="composer-card">
+        <div class="composer-card ${state.promptRunning ? 'is-working' : turnJustFinished ? 'is-done' : ''}">
           <div id="composer-suggestions" class="composer-suggestions" hidden></div><textarea class="composer-input" id="composer-input" placeholder="Ask anything. @ files, $ nodes, / commands">${esc(state.promptDraft)}</textarea>
           <div class="attachment-chips">${currentAttachments().map(path => `<button class="ds-btn ds-btn-sm" data-remove-attachment="${esc(path)}" title="Remove attachment">${esc(path)} &times;</button>`).join('')}</div>
           <div class="composer-bar">
@@ -1503,6 +1513,9 @@ async function sendPrompt() {
     attachmentDrafts.delete(key);
     state.messages[key] = result.messages;
     state.statusText = result.warning || 'Turn complete';
+    turnJustFinished = true;
+    window.clearTimeout(turnDoneTimer);
+    turnDoneTimer = window.setTimeout(() => { turnJustFinished = false; render(); }, 4000);
     if (localStorage.getItem('aide.notify') === 'on') toast('Agent reply received');
     if (result.warning) toast(result.warning, 'error');
   } catch (error) {

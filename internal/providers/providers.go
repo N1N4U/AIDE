@@ -290,34 +290,166 @@ func RunPrompt(ctx context.Context, providerID, workDir, role, prompt string, on
 	return full.String(), nil
 }
 
+func countDiffLines(oldStr, newStr string) (added, removed int) {
+	if oldStr != "" {
+		removed = strings.Count(oldStr, "\n") + 1
+	}
+	if newStr != "" {
+		added = strings.Count(newStr, "\n") + 1
+	}
+	return
+}
+
+func countUnifiedDiff(diff string) (added, removed int) {
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			added++
+		} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			removed++
+		}
+	}
+	return
+}
+
+func shortenActivity(s string, max int) string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if len(s) > max {
+		return s[:max-1] + "…"
+	}
+	return s
+}
+
 func toolActivity(provider string, data []byte) string {
-	var event struct {
-		Type string
-		Item struct{ Type, Status string }
-	}
-	if json.Unmarshal(data, &event) != nil {
-		return ""
-	}
-	if provider == "opencode" && event.Type == "tool_use" {
-		return "Tool activity completed"
+	if provider == "opencode" {
+		var event struct {
+			Type string `json:"type"`
+			Part struct {
+				Tool  string `json:"tool"`
+				State struct {
+					Status string `json:"status"`
+					Title  string `json:"title"`
+					Input  struct {
+						FilePath  string `json:"filePath"`
+						FilePath2 string `json:"file_path"`
+						Path      string `json:"path"`
+						Command   string `json:"command"`
+						Pattern   string `json:"pattern"`
+						OldString string `json:"oldString"`
+						NewString string `json:"newString"`
+						OldStr    string `json:"old_string"`
+						NewStr    string `json:"new_string"`
+						Content   string `json:"content"`
+					} `json:"input"`
+					Metadata struct {
+						Diff string `json:"diff"`
+					} `json:"metadata"`
+				} `json:"state"`
+			} `json:"part"`
+		}
+		if json.Unmarshal(data, &event) != nil || event.Type != "tool_use" {
+			return ""
+		}
+		tool := strings.TrimSpace(event.Part.Tool)
+		if tool == "" {
+			tool = "tool"
+		}
+		in := event.Part.State.Input
+		target := in.FilePath
+		if target == "" {
+			target = in.FilePath2
+		}
+		if target == "" {
+			target = in.Path
+		}
+		added, removed := 0, 0
+		if event.Part.State.Metadata.Diff != "" {
+			added, removed = countUnifiedDiff(event.Part.State.Metadata.Diff)
+		} else if in.OldString != "" || in.NewString != "" {
+			added, removed = countDiffLines(in.OldString, in.NewString)
+		} else if in.OldStr != "" || in.NewStr != "" {
+			added, removed = countDiffLines(in.OldStr, in.NewStr)
+		} else if in.Content != "" && (strings.Contains(strings.ToLower(tool), "write") || strings.Contains(strings.ToLower(tool), "create")) {
+			added = strings.Count(in.Content, "\n") + 1
+		}
+		detail := ""
+		switch {
+		case in.Command != "":
+			detail = shortenActivity(in.Command, 90)
+		case target != "":
+			detail = shortenActivity(target, 90)
+		case in.Pattern != "":
+			detail = `"` + shortenActivity(in.Pattern, 60) + `"`
+		case event.Part.State.Title != "":
+			detail = shortenActivity(event.Part.State.Title, 90)
+		}
+		label := strings.ToUpper(tool[:1]) + tool[1:]
+		if detail != "" {
+			label += " " + detail
+		}
+		if added > 0 || removed > 0 {
+			if added > 0 && removed > 0 {
+				label += fmt.Sprintf(" (+%d -%d)", added, removed)
+			} else if added > 0 {
+				label += fmt.Sprintf(" (+%d)", added)
+			} else {
+				label += fmt.Sprintf(" (-%d)", removed)
+			}
+		}
+		return label
 	}
 	if provider == "codex" {
+		var event struct {
+			Type string `json:"type"`
+			Item struct {
+				Type    string `json:"type"`
+				Status  string `json:"status"`
+				Command string `json:"command"`
+				Server  string `json:"server"`
+				Tool    string `json:"tool"`
+				Changes []struct {
+					Path string `json:"path"`
+					Kind string `json:"kind"`
+				} `json:"changes"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(data, &event) != nil {
+			return ""
+		}
 		switch event.Type {
 		case "item.started", "item.completed":
 			if event.Item.Type == "command_execution" {
+				cmdText := shortenActivity(event.Item.Command, 90)
+				if cmdText == "" {
+					cmdText = "command"
+				}
 				if event.Type == "item.started" {
-					return "Command started"
+					return "Run " + cmdText
 				}
 				if event.Item.Status == "failed" {
-					return "Command failed"
+					return "Failed: " + cmdText
 				}
-				return "Command completed"
+				return "Ran " + cmdText
 			}
 			if event.Item.Type == "file_change" && event.Type == "item.completed" {
-				return "File change reported"
+				if len(event.Item.Changes) == 0 {
+					return "Edited workspace file"
+				}
+				first := event.Item.Changes[0]
+				kind := first.Kind
+				if kind == "" {
+					kind = "Edit"
+				}
+				suffix := ""
+				if len(event.Item.Changes) > 1 {
+					suffix = fmt.Sprintf(" (+%d more)", len(event.Item.Changes)-1)
+				}
+				return fmt.Sprintf("%s %s%s", strings.ToUpper(kind[:1])+kind[1:], shortenActivity(first.Path, 80), suffix)
 			}
 			if event.Item.Type == "mcp_tool_call" && event.Type == "item.completed" {
-				return "MCP tool activity completed"
+				if event.Item.Tool != "" {
+					return "MCP " + shortenActivity(event.Item.Server+"."+event.Item.Tool, 80)
+				}
+				return "MCP tool completed"
 			}
 		}
 	}

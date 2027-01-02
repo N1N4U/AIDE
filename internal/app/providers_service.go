@@ -78,28 +78,65 @@ func (s *Service) StartCatalogPrefetch() {
 	})
 }
 
+// StartInstanceCatalogPrefetch spawns a one-shot background goroutine to fetch
+// and cache the model catalog for a single provider instance/account (e.g. when
+// a new account is added or its profile/env settings change), then exits cleanly.
+func (s *Service) StartInstanceCatalogPrefetch(id string) {
+	go func() {
+		ensureCatalogDiskLoaded()
+		inst, ok := providers.GetInstance(id)
+		if !ok {
+			return
+		}
+		cat, err := providers.DiscoverModelsForInstance(inst)
+		if err != nil || len(cat.Models) == 0 {
+			return
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		catalogMu.Lock()
+		catalogMem[inst.ID] = cat
+		catalogUpdatedAt = now
+		lastProbeAt = now
+		snapshot := make(map[string]providers.Catalog, len(catalogMem))
+		for k, v := range catalogMem {
+			snapshot[k] = v
+		}
+		catalogMu.Unlock()
+		saveCatalogDisk(now, snapshot)
+	}()
+}
+
 func (s *Service) refreshAllCatalogsSync() map[string]providers.Catalog {
 	ensureCatalogDiskLoaded()
-	detected := providers.DetectAll()
+	detectedMap := map[string]providers.Info{}
+	for _, info := range providers.DetectAll() {
+		detectedMap[info.ID] = info
+	}
+	instances, _ := providers.LoadInstances()
+	if len(instances) == 0 {
+		instances = providers.DefaultInstances()
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	results := map[string]providers.Catalog{}
 
-	for _, info := range detected {
-		if !info.Installed && info.ID != "claude" && info.ID != "gemini" {
+	for _, inst := range instances {
+		info := detectedMap[inst.Driver]
+		hasOverride := inst.BinaryPath != ""
+		if !info.Installed && !hasOverride && inst.Driver != "claude" && inst.Driver != "gemini" {
 			continue
 		}
 		wg.Add(1)
-		go func(driver string) {
+		go func(target providers.Instance) {
 			defer wg.Done()
-			cat, err := providers.DiscoverModels(driver)
+			cat, err := providers.DiscoverModelsForInstance(target)
 			if err != nil || len(cat.Models) == 0 {
 				return
 			}
 			mu.Lock()
-			results[driver] = cat
+			results[target.ID] = cat
 			mu.Unlock()
-		}(info.ID)
+		}(inst)
 	}
 	wg.Wait()
 
@@ -227,11 +264,25 @@ func (s *Service) ListProviderInstances() (ProviderInstancesResponse, error) {
 }
 
 func (s *Service) SaveProviderInstance(inst providers.Instance) (providers.Instance, error) {
-	return providers.UpsertInstance(inst)
+	prev, hadPrev := providers.GetInstance(inst.ID)
+	saved, err := providers.UpsertInstance(inst)
+	if err != nil {
+		return saved, err
+	}
+	if !hadPrev || prev.HomeDir != saved.HomeDir || prev.BinaryPath != saved.BinaryPath || prev.ServerURL != saved.ServerURL || prev.ServerPassword != saved.ServerPassword || len(prev.Env) != len(saved.Env) || (!prev.Enabled && saved.Enabled) {
+		s.StartInstanceCatalogPrefetch(saved.ID)
+	}
+	return saved, nil
 }
 
 func (s *Service) AddProviderInstance(driver, displayName string) (providers.Instance, error) {
-	return providers.AddInstance(driver, displayName)
+	created, err := providers.AddInstance(driver, displayName)
+	if err != nil {
+		return created, err
+	}
+	// Spawn a background goroutine to prefetch this new account's model catalog immediately.
+	s.StartInstanceCatalogPrefetch(created.ID)
+	return created, nil
 }
 
 func (s *Service) DeleteProviderInstance(id string) error {
