@@ -563,26 +563,24 @@ func safeResolve(dir, relPath string) (string, error) {
 	return clean, nil
 }
 
-// RevealInExplorer opens the OS file manager highlighting the given relative path.
+// RevealInExplorer opens the OS default file manager (e.g., RustFly, Explorer) at the target folder.
 func (s *Service) RevealInExplorer(dir, relPath string) error {
 	target, err := safeResolve(dir, relPath)
 	if err != nil {
 		return err
 	}
+	if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() {
+		target = filepath.Dir(target)
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
-			cmd = exec.Command("explorer.exe", target)
-		} else {
-			cmd = exec.Command("explorer.exe", "/select,", target)
-		}
+		// Using ShellExecute via `start ""` respects the user's default folder handler (e.g. RustFly).
+		cmd = exec.Command("cmd.exe", "/C", "start", "", target)
+		proc.HideWindow(cmd)
 	case "darwin":
-		cmd = exec.Command("open", "-R", target)
+		cmd = exec.Command("open", target)
 	default:
-		if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() {
-			target = filepath.Dir(target)
-		}
 		cmd = exec.Command("xdg-open", target)
 	}
 	return cmd.Start()
@@ -672,6 +670,10 @@ func (s *Service) CopyFileTree(dir, startRel string, dirsOnly bool) (string, err
 	base, err := safeResolve(dir, startRel)
 	if err != nil {
 		return "", err
+	}
+	if info, statErr := os.Stat(base); statErr == nil && !info.IsDir() {
+		base = filepath.Dir(base)
+		startRel, _ = filepath.Rel(dir, base)
 	}
 	ignore := map[string]bool{".git": true, "node_modules": true, "dist": true, "bin": true, "target": true}
 	var b strings.Builder
